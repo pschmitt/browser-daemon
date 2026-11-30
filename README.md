@@ -3,7 +3,6 @@
 </p>
 
 <p align="center">
-  <a href="https://nixbot.brkn.lol/repos/github/pschmitt/browser-daemon"><img src="https://nixbot.brkn.lol/repos/github/pschmitt/browser-daemon/badge.svg?branch=main" alt="nixbot"></a>
   <a href="https://my.home-assistant.io/redirect/marketplace_repository/?owner=pschmitt&repository=browser-daemon&category=integration"><img src="https://my.home-assistant.io/badges/marketplace_repository.svg" alt="Open this integration in Home Assistant Marketplace"></a>
   <a href="https://build.brkn.lol/badge/browser-daemon"><img src="https://build.brkn.lol/badge/browser-daemon.svg" alt="circus"></a>
 </p>
