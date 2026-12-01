@@ -162,6 +162,9 @@ pub struct CopyInfo {
     pub pool: Option<String>,
     pub generation: u64,
     pub owner_since_secs: Option<u64>,
+    /// A browser runs on this copy (owned copies only). Older nodes leave it out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_use: bool,
 }
 
 impl CopyInfo {
@@ -173,13 +176,22 @@ impl CopyInfo {
             pool: meta.pool.clone(),
             generation: meta.generation,
             owner_since_secs: meta.owner_since_secs,
+            in_use: false,
         }
     }
 
-    /// Which of two copies of one profile is newer: generation, then the later
-    /// promotion, then the node name (so every node picks the same one).
-    fn rank<'a>(&self, node: &'a str) -> (u64, u64, &'a str) {
-        (self.generation, self.owner_since_secs.unwrap_or(0), node)
+    /// Which of two copies of one profile wins: the one a browser runs on, then
+    /// generation, then the later promotion, then the node name (so every node
+    /// picks the same one). A running copy holds what its session writes and
+    /// cannot step down until that session ends, which for a persistent one is
+    /// never: an idle copy yields to it instead, even with a higher generation.
+    fn rank<'a>(&self, node: &'a str) -> (bool, u64, u64, &'a str) {
+        (
+            self.in_use,
+            self.generation,
+            self.owner_since_secs.unwrap_or(0),
+            node,
+        )
     }
 }
 
@@ -212,12 +224,15 @@ pub async fn list_replicas(profiles_dir: &Path) -> Vec<CopyInfo> {
 }
 
 async fn local_copies(state: &AppState) -> NodeCopies {
-    let primaries = profiles::list(&state.config.profiles_dir)
-        .await
-        .iter()
-        .filter(|p| p.meta.pool.is_some())
-        .map(|p| CopyInfo::of(&p.meta))
-        .collect();
+    let mut primaries = Vec::new();
+    for p in profiles::list(&state.config.profiles_dir).await {
+        if p.meta.pool.is_some() {
+            primaries.push(CopyInfo {
+                in_use: profile_use(state, p.meta.id).await.is_some(),
+                ..CopyInfo::of(&p.meta)
+            });
+        }
+    }
     NodeCopies {
         node: state.node_name.clone(),
         labels: state.effective_groups(),
@@ -991,34 +1006,53 @@ pub async fn drop_replicas(state: &AppState, id: Uuid, pool: &str) {
 }
 
 /// Two nodes own one profile (a replica was promoted while the owner was away):
-/// the older copy steps down, after a backup of what it had.
+/// the losing copy (see [`CopyInfo::rank`]) steps down, after a backup of what it
+/// had. Returns whether this copy lost or must wait (no sync this round).
 async fn settle_conflicts(
     state: &AppState,
     profile: &Profile,
     peers: &[(String, NodeCopies)],
 ) -> bool {
-    let mine = CopyInfo::of(&profile.meta);
-    let Some(winner) = peers
+    let others: Vec<(&CopyInfo, &String)> = peers
         .iter()
         .flat_map(|(_, c)| {
             c.primaries
                 .iter()
-                .filter(|p| p.id == mine.id)
+                .filter(|p| p.id == profile.meta.id)
                 .map(move |p| (p, &c.node))
         })
+        .collect();
+    if others.is_empty() {
+        return false;
+    }
+    let _lock = state.profile_locks.lock(profile.meta.id).await;
+    // Fresh under the lock: a session may have started or ended since the listing.
+    let Some(profile) =
+        profiles::find(&state.config.profiles_dir, &profile.meta.id.to_string()).await
+    else {
+        return true;
+    };
+    let mine = CopyInfo {
+        in_use: profile_use(state, profile.meta.id).await.is_some(),
+        ..CopyInfo::of(&profile.meta)
+    };
+    let Some(winner) = others
+        .iter()
         .filter(|(p, node)| p.rank(node) > mine.rank(&state.node_name))
         .max_by(|a, b| a.0.rank(a.1).cmp(&b.0.rank(b.1)))
     else {
+        // This copy wins: the loser steps down on its own node.
+        carry_generation(&profile, &mine, &others).await;
         return false;
     };
-    let _lock = state.profile_locks.lock(mine.id).await;
-    if profile_use(state, mine.id).await.is_some() {
-        warn!(profile = %mine.name, other = %winner.1, "Two nodes own this profile; it is in use here, so it stays until its session ends");
+    if mine.in_use {
+        // Both copies have a browser: neither can step down while its session runs.
+        warn!(profile = %mine.name, other = %winner.1, "Two nodes own this profile and both run a browser on it; this copy stays until its session ends");
         return true;
     }
     match backups::create(
         &state.config.profiles_dir,
-        profile,
+        &profile,
         Some("replication conflict"),
     )
     .await
@@ -1029,13 +1063,37 @@ async fn settle_conflicts(
             return true;
         }
     }
-    match demote(state, profile).await {
+    match demote(state, &profile).await {
+        Ok(()) if winner.0.in_use => {
+            warn!(profile = %mine.name, generation = mine.generation, owner = %winner.1, owner_generation = winner.0.generation, "Another node runs a browser on its copy of this profile: this one is a replica now (backup kept)")
+        }
         Ok(()) => {
             warn!(profile = %mine.name, generation = mine.generation, owner = %winner.1, owner_generation = winner.0.generation, "Another node owns a newer copy of this profile: this one is a replica now (backup kept)")
         }
         Err(e) => warn!(profile = %mine.name, error = %e, "Could not step down"),
     }
     true
+}
+
+/// This copy won the conflict; if a losing copy counted more sessions (it won
+/// because a browser runs here), take over its count, so this copy is again the
+/// newest by generation once the other has stepped down and every replica ranks
+/// below it. The caller holds the profile's lock.
+async fn carry_generation(profile: &Profile, mine: &CopyInfo, others: &[(&CopyInfo, &String)]) {
+    let Some(highest) = others.iter().map(|(p, _)| p.generation).max() else {
+        return;
+    };
+    if highest <= mine.generation {
+        return;
+    }
+    let mut meta = profile.meta.clone();
+    meta.generation = highest;
+    match profiles::write_meta(&profile.dir, &meta).await {
+        Ok(()) => {
+            info!(profile = %meta.name, from = mine.generation, to = highest, "Profile kept over a copy with more sessions: generation carried over")
+        }
+        Err(e) => warn!(profile = %meta.name, error = %e, "Could not carry the generation over"),
+    }
 }
 
 /// One catch-up round over this node's pooled profiles.
@@ -1175,10 +1233,39 @@ mod tests {
             pool: Some("cloud".into()),
             generation,
             owner_since_secs: Some(since),
+            in_use: false,
         };
         assert!(copy(5, 1).rank("a") > copy(4, 9).rank("z"));
         assert!(copy(5, 9).rank("a") > copy(5, 1).rank("z"));
         assert!(copy(5, 1).rank("b") > copy(5, 1).rank("a"));
+    }
+
+    #[test]
+    fn a_running_copy_wins_over_an_idle_newer_one() {
+        let copy = |generation, in_use| CopyInfo {
+            id: Uuid::nil(),
+            name: "p".into(),
+            engine: BrowserEngine::Chromium,
+            pool: Some("cloud".into()),
+            generation,
+            owner_since_secs: Some(1),
+            in_use,
+        };
+        // The split that blocked a persistent session for good: the idle copy has
+        // more sessions, the running one cannot step down.
+        assert!(copy(267, true).rank("rofl-14") > copy(270, false).rank("rofl-13"));
+        assert!(copy(270, true).rank("a") > copy(267, true).rank("z"));
+        // Older nodes leave the flag out: idle, as before.
+        let old: CopyInfo = serde_json::from_value(serde_json::json!({
+            "id": Uuid::nil(), "name": "p", "engine": "chromium", "pool": "cloud",
+            "generation": 3, "owner_since_secs": null
+        }))
+        .unwrap();
+        assert!(!old.in_use);
+        assert!(serde_json::to_value(copy(1, false))
+            .unwrap()
+            .get("in_use")
+            .is_none());
     }
 
     #[test]

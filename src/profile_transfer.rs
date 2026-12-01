@@ -422,6 +422,44 @@ pub(crate) struct Placement {
     pub profile: Option<String>,
 }
 
+/// The copy of a profile that several nodes own that replication keeps: the one
+/// a browser runs on, then the highest generation, then the node name (as
+/// `replication::CopyInfo::rank`). None when the copies are different profiles
+/// that share a name, which only a person can resolve.
+fn authoritative_copy<'a>(copies: &[&'a MeshProfile]) -> Option<&'a MeshProfile> {
+    let id = copies.first()?.profile.id?;
+    if copies.iter().any(|c| c.profile.id != Some(id)) {
+        return None;
+    }
+    copies.iter().copied().max_by(|a, b| {
+        (
+            a.profile.session_id.is_some(),
+            a.profile.generation,
+            &a.node_name,
+        )
+            .cmp(&(
+                b.profile.session_id.is_some(),
+                b.profile.generation,
+                &b.node_name,
+            ))
+    })
+}
+
+/// The mesh's copy of a profile that placement uses, and whether other nodes own
+/// copies of it too.
+fn placed_copy<'a>(ov: &'a MeshOverview, name: &str) -> (Option<&'a MeshProfile>, bool) {
+    let hits: Vec<_> = ov
+        .profiles
+        .iter()
+        .filter(|p| p.profile.name == name)
+        .collect();
+    match hits.as_slice() {
+        [] => (None, false),
+        [one] => (Some(*one), false),
+        _ => (authoritative_copy(&hits), true),
+    }
+}
+
 fn select_placement(
     ov: &MeshOverview,
     req: &PlacementRequest,
@@ -463,16 +501,27 @@ fn select_placement(
                     "Profile not found in mesh",
                 ))
             }
+            // One profile owned by several nodes (a replica took over while the owner
+            // was away): the copy that wins the conflict, which replication keeps.
             _ => {
-                return Err(api_error(
-                    StatusCode::CONFLICT,
-                    "Profile exists on several nodes; resolve duplicate copies before placement",
-                ))
+                match authoritative_copy(&hits) {
+                    Some(copy) => Some(copy),
+                    None => return Err(api_error(
+                        StatusCode::CONFLICT,
+                        "Different profiles share this name on several nodes; rename or delete one",
+                    )),
+                }
             }
         }
     } else {
         None
     };
+    // While several nodes own the profile, it stays where the kept copy is: a move
+    // would hand off or transfer one copy while the other still exists.
+    let split = req
+        .profile
+        .as_deref()
+        .is_some_and(|name| placed_copy(ov, name).1);
     let engine = profile
         .map(|p| p.profile.engine)
         .or(req.engine)
@@ -504,6 +553,7 @@ fn select_placement(
     let target = candidates
         .filter(|(name, _, _, _, groups, engines)| {
             req.node.as_ref().is_none_or(|n| n == *name)
+                && (!split || profile.is_some_and(|p| &p.node_name == *name))
                 && req.group.as_ref().is_none_or(|g| groups.contains(g))
                 && engines.contains(&engine)
         })
@@ -578,7 +628,7 @@ pub(crate) async fn api_place_browser(
         .unwrap_or_default();
     let placement = select_placement(&ov, &req, &down_holders)?;
     if let Some(name) = req.profile.as_deref() {
-        let Some(source) = ov.profiles.iter().find(|p| p.profile.name == name) else {
+        let Some(source) = placed_copy(&ov, name).0 else {
             return Ok(Json(placement));
         };
         let target_labels = if placement.node == ov.local_node.name {
@@ -842,6 +892,68 @@ mod tests {
         ov.peers[0].profiles_count = 0;
         add_profile(&mut ov, "worker", false);
         assert!(select_placement(&ov, &req, &[]).is_err());
+    }
+
+    fn add_copy(ov: &mut MeshOverview, node: &str, id: &str, generation: u64, active: bool) {
+        ov.profiles.push(
+            serde_json::from_value(serde_json::json!({
+                "id": id, "name": "demo", "engine": "chromium", "size_bytes": 0,
+                "is_active": active, "generation": generation,
+                "session_id": active.then_some("00000000-0000-0000-0000-000000000001"),
+                "created_at_secs": null, "modified_at_secs": null,
+                "node_name": node, "node_url": format!("https://{node}.example.com"),
+                "is_local": node == "home"
+            }))
+            .unwrap(),
+        );
+    }
+
+    const SPLIT_ID: &str = "00000000-0000-0000-0000-0000000000aa";
+
+    #[test]
+    fn a_split_profile_is_placed_on_its_running_copy() {
+        // Both nodes own one profile; the browser runs on the copy with fewer
+        // sessions. Placement keeps it there even though the other node is idler.
+        let mut ov = placement_overview();
+        ov.local_node.groups.push("cloud".into());
+        ov.local_node.active_sessions = 3;
+        ov.peers[0].profiles_count = 1;
+        ov.local_node.profiles_count = 1;
+        add_copy(&mut ov, "home", SPLIT_ID, 267, true);
+        add_copy(&mut ov, "worker", SPLIT_ID, 270, false);
+        let req = placement_request(Some("demo"), None, Some("cloud"));
+        assert_eq!(select_placement(&ov, &req, &[]).unwrap().node, "home");
+        assert_eq!(placed_copy(&ov, "demo").0.unwrap().node_name, "home");
+        // Asking for the other node explicitly is refused rather than splitting further.
+        let req = placement_request(Some("demo"), Some("worker"), None);
+        assert!(select_placement(&ov, &req, &[]).is_err());
+    }
+
+    #[test]
+    fn an_idle_split_profile_stays_on_its_newest_copy() {
+        let mut ov = placement_overview();
+        ov.local_node.groups.push("cloud".into());
+        ov.peers[0].active_sessions = 3;
+        add_copy(&mut ov, "home", SPLIT_ID, 4, false);
+        add_copy(&mut ov, "worker", SPLIT_ID, 5, false);
+        let req = placement_request(Some("demo"), None, Some("cloud"));
+        assert_eq!(select_placement(&ov, &req, &[]).unwrap().node, "worker");
+    }
+
+    #[test]
+    fn different_profiles_sharing_a_name_are_still_refused() {
+        let mut ov = placement_overview();
+        add_copy(&mut ov, "home", SPLIT_ID, 4, true);
+        add_copy(
+            &mut ov,
+            "worker",
+            "00000000-0000-0000-0000-0000000000bb",
+            9,
+            false,
+        );
+        let req = placement_request(Some("demo"), None, None);
+        let err = select_placement(&ov, &req, &[]).err().unwrap();
+        assert_eq!(err.0, StatusCode::CONFLICT);
     }
 
     #[test]

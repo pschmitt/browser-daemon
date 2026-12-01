@@ -42,7 +42,8 @@ new profile concurrently must coordinate its name and destination.
 An active profile can stay on a matching node, but cannot be moved. Transfers
 never overwrite a destination profile. Duplicate names, incomplete profile
 inventory and a group without available capacity cause an error rather than
-fallback. A node that is down stops only what it may hold. Each
+fallback; one profile that several nodes own after a replication conflict is
+not a duplicate (see below). A node that is down stops only what it may hold. Each
 node remembers the profiles its peers had when they last answered: a profile
 that a down node had is an error until it is back, as creating it would lose its
 logins to a new, empty copy. Any other profile is found or created as usual. A
@@ -92,9 +93,14 @@ replica in `<profiles>/.replicas/<id>/`.
 - **The owner is unreachable.** Placement promotes the newest replica among the
   nodes that answer, instead of failing. What a session on the lost owner wrote
   after its last sync is lost. When that node is back, two nodes own the
-  profile; within five minutes the older copy (lower generation, then the
-  earlier promotion) is backed up (backup label `replication conflict`) and
-  steps down to a replica. Until then, placement reports the duplicate.
+  profile; within five minutes the losing copy is backed up (backup label
+  `replication conflict`) and steps down to a replica. A copy a browser runs on
+  wins over an idle one, whatever their generations: it holds what its session
+  writes, and a persistent session never ends to let it step down. It also
+  takes over the other copy's generation. Otherwise the older copy loses (lower
+  generation, then the earlier promotion). When both copies run a browser,
+  neither steps down until its session ends. Until the conflict is settled,
+  placement uses the winning copy and keeps the browser on its node.
 
 Replicas put the profile's logins on every node of the pool: give a pool only
 to profiles that should be there.
