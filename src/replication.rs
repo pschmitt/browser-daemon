@@ -1075,24 +1075,32 @@ async fn settle_conflicts(
     true
 }
 
-/// This copy won the conflict; if a losing copy counted more sessions (it won
-/// because a browser runs here), take over its count, so this copy is again the
-/// newest by generation once the other has stepped down and every replica ranks
-/// below it. The caller holds the profile's lock.
+/// The generation a winning copy takes so it ranks above every losing copy, or
+/// None when it already does. A loser that steps down keeps its own files as a
+/// replica, and the winner cannot sync over them while its session runs (it may
+/// be persistent): an equal count would report that replica as current and could
+/// promote it as the newest copy if the winner's node went away.
+fn carried_generation(mine: u64, others: impl IntoIterator<Item = u64>) -> Option<u64> {
+    let highest = others.into_iter().max()?;
+    (highest >= mine).then_some(highest + 1)
+}
+
+/// This copy won the conflict (a browser runs here) over copies that counted as
+/// many sessions or more: rank above them, so their replicas show as behind until
+/// a sync replaces them. The caller holds the profile's lock.
 async fn carry_generation(profile: &Profile, mine: &CopyInfo, others: &[(&CopyInfo, &String)]) {
-    let Some(highest) = others.iter().map(|(p, _)| p.generation).max() else {
+    let Some(generation) =
+        carried_generation(mine.generation, others.iter().map(|(p, _)| p.generation))
+    else {
         return;
     };
-    if highest <= mine.generation {
-        return;
-    }
     let mut meta = profile.meta.clone();
-    meta.generation = highest;
+    meta.generation = generation;
     match profiles::write_meta(&profile.dir, &meta).await {
         Ok(()) => {
-            info!(profile = %meta.name, from = mine.generation, to = highest, "Profile kept over a copy with more sessions: generation carried over")
+            info!(profile = %meta.name, from = mine.generation, to = generation, "Profile kept over a copy with as many sessions or more: generation raised above it")
         }
-        Err(e) => warn!(profile = %meta.name, error = %e, "Could not carry the generation over"),
+        Err(e) => warn!(profile = %meta.name, error = %e, "Could not raise the generation"),
     }
 }
 
@@ -1262,6 +1270,11 @@ mod tests {
         }))
         .unwrap();
         assert!(!old.in_use);
+        // The winner ends strictly above every loser, so their replicas show as behind.
+        assert_eq!(carried_generation(267, [270]), Some(271));
+        assert_eq!(carried_generation(271, [271]), Some(272));
+        assert_eq!(carried_generation(272, [271]), None);
+        assert_eq!(carried_generation(5, []), None);
         assert!(serde_json::to_value(copy(1, false))
             .unwrap()
             .get("in_use")

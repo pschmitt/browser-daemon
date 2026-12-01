@@ -96,8 +96,9 @@ replica in `<profiles>/.replicas/<id>/`.
   profile; within five minutes the losing copy is backed up (backup label
   `replication conflict`) and steps down to a replica. A copy a browser runs on
   wins over an idle one, whatever their generations: it holds what its session
-  writes, and a persistent session never ends to let it step down. It also
-  takes over the other copy's generation. Otherwise the older copy loses (lower
+  writes, and a persistent session never ends to let it step down. Its
+  generation is raised above the other copy's, so that copy, now a replica
+  with its own files, shows as behind until a sync replaces it. Otherwise the older copy loses (lower
   generation, then the earlier promotion). When both copies run a browser,
   neither steps down until its session ends. Until the conflict is settled,
   placement uses the winning copy and keeps the browser on its node.
