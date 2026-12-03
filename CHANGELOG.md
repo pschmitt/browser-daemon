@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.23.11] - 2026-12-03
+
 ### Added
 
 * `tabs close --force` (`POST /v1/tabs/{id}/close?force=true`, scope
