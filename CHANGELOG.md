@@ -9,6 +9,22 @@
   confirmation, such as a running Teams call: the extension attaches the
   debugger for the close and accepts that dialog only.
 
+### Changed
+
+* Paired browsers keep their key for 30 days instead of 24 hours without
+  connecting, so a browser used every few days is no longer rejected
+  ("Pairing rejected (1005)").
+* Updated RBW to 2.49.1 and the Rust dependencies and flake inputs.
+
+### Fixed
+
+* A profile split between two nodes (a replica took over while the owner
+  was away and the owner came back with a persistent session) settles in
+  favour of the copy a browser runs on, instead of refusing placement with
+  409 until the session ends.
+* The copy that wins such a split gets a generation above every losing copy,
+  so a stale replica no longer looks current.
+
 ## [0.23.10] - 2026-11-28
 
 ### Added
