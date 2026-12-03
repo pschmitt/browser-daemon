@@ -320,7 +320,7 @@ pub struct Args {
 
     /// Forget a remembered browser (extension node) that has not connected for
     /// this many hours, revoking its key; 0 keeps them until revoked.
-    #[arg(long, default_value_t = 24)]
+    #[arg(long, default_value_t = 720)]
     pub browser_forget_after_hours: u64,
 
     /// Record new sessions unless they opt out (`--record-sessions false` to turn off).

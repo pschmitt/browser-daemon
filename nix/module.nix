@@ -302,7 +302,7 @@ in
 
     browserForgetAfterHours = lib.mkOption {
       type = lib.types.ints.unsigned;
-      default = 24;
+      default = 720;
       description = "Forget remembered browsers (extension nodes) that have not connected for this many hours, revoking their key. 0 keeps them until revoked.";
     };
 
