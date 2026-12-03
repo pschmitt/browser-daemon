@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Added
+
+* `tabs close --force` (`POST /v1/tabs/{id}/close?force=true`, scope
+  `tabs:debug`) closes local Chromium tabs past their "Leave site?"
+  confirmation, such as a running Teams call: the extension attaches the
+  debugger for the close and accepts that dialog only.
+
 ## [0.23.10] - 2026-11-28
 
 ### Added

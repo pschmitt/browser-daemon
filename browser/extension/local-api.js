@@ -92,6 +92,46 @@ globalThis.localApi = (() => {
     retryDelay = Math.min(retryDelay * 2, MAX_RETRY);
   }
 
+  // Chromium asks "Leave site?" when tabs.remove meets a beforeunload handler
+  // (a Teams call, a dirty form), and the tab stays open. A forced close
+  // attaches the debugger for the call and accepts that one dialog; dialogs of
+  // tabs not being force-closed are never touched.
+  const forceClosing = new Set();
+  if (onChromium && ext.debugger) {
+    ext.debugger.onEvent.addListener((source, method, params) => {
+      if (method !== 'Page.javascriptDialogOpening' || params?.type !== 'beforeunload' || !forceClosing.has(source.tabId)) return;
+      ext.debugger.sendCommand({tabId: source.tabId}, 'Page.handleJavaScriptDialog', {accept: true}).catch(() => {});
+    });
+  }
+
+  async function forceClose(tabId) {
+    if (!onChromium || !ext.debugger) return ext.tabs.remove(tabId);
+    const target = {tabId};
+    let ours = false;
+    try {
+      await ext.debugger.attach(target, '1.3');
+      ours = true;
+    } catch (error) {
+      // Shared with the daemon: its attachment delivers the events to us too.
+      // Anything else (no permission, a browser page): close the normal way.
+      if (!/already attached/i.test(error?.message || '')) return ext.tabs.remove(tabId);
+    }
+    forceClosing.add(tabId);
+    const done = () => {
+      if (!forceClosing.delete(tabId)) return;
+      if (ours) ext.debugger.detach(target).catch(() => { /* Closed already. */ });
+    };
+    // tabs.remove may settle before the dialog is answered: keep listening a while.
+    setTimeout(done, 5000);
+    try {
+      await ext.debugger.sendCommand(target, 'Page.enable');
+      await ext.tabs.remove(tabId);
+    } catch (error) {
+      done();
+      throw error;
+    }
+  }
+
   // A command from the local server (`browser-daemon tabs activate|close|open|…`),
   // only ever from our own native host.
   async function runCommand(from, message) {
@@ -104,7 +144,7 @@ globalThis.localApi = (() => {
       } else if (message.action === 'activate' || message.action === 'close') {
         const tab = await ext.tabs.get(message.tab);
         if (message.action === 'close') {
-          await ext.tabs.remove(tab.id);
+          await (message.force === true ? forceClose(tab.id) : ext.tabs.remove(tab.id));
         } else {
           await ext.tabs.update(tab.id, {active: true});
           if (ext.windows) await ext.windows.update(tab.windowId, {focused: true});

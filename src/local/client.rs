@@ -185,6 +185,10 @@ enum TabsCommand {
     Close {
         #[command(flatten)]
         sources: Sources,
+        /// Close past the page's "Leave site?" confirmation (local Chromium
+        /// tabs; the token needs `tabs:debug`).
+        #[arg(long)]
+        force: bool,
         #[arg(required = true, add = ArgValueCompleter::new(complete_tab_ids))]
         ids: Vec<String>,
     },
@@ -693,13 +697,15 @@ async fn collect(args: &TabClient, src: Sources, quiet: bool) -> R<Vec<Row>> {
 
 /// Activate or close a tab where it lives: this machine's browser (local
 /// API), a paired browser (the daemon's extension command) or a session.
-async fn act(args: &TabClient, row: &Row, action: &str) -> R<()> {
+/// `force` closes past a "Leave site?" confirmation (local tabs only).
+async fn act(args: &TabClient, row: &Row, action: &str, force: bool) -> R<()> {
     match row.source {
         "local" => {
             let local = args.local.clone();
             let path = format!(
-                "/v1/tabs/{}/{action}",
-                utf8_percent_encode(&row.id, NON_ALPHANUMERIC)
+                "/v1/tabs/{}/{action}{}",
+                utf8_percent_encode(&row.id, NON_ALPHANUMERIC),
+                if force { "?force=true" } else { "" }
             );
             tokio::task::block_in_place(|| {
                 local_request(&local, "POST", &path, None, CONTROL_WAIT)
@@ -1063,13 +1069,13 @@ pub async fn tabs(args: TabsArgs) -> R<()> {
             let Some(row) = rows.iter().find(|r| r.id == *id) else {
                 return fail(EXIT_NOT_FOUND, format!("no tab {id}"));
             };
-            act(&client, row, "activate").await?;
+            act(&client, row, "activate", false).await?;
         }
-        TabsCommand::Close { ids, .. } => {
+        TabsCommand::Close { ids, force, .. } => {
             let mut missing = Vec::new();
             for id in ids {
                 match rows.iter().find(|r| r.id == *id) {
-                    Some(row) => act(&client, row, "close").await?,
+                    Some(row) => act(&client, row, "close", *force).await?,
                     None => missing.push(id.as_str()),
                 }
             }

@@ -67,9 +67,11 @@ test('malformed and oversized commands are rejected', () => {
 // Manual sharing unless a test says otherwise: most check per-tab grants.
 function harness(firefox = false, stored = {shareAll: false}, userAgent = '', session = {}, contextMenus = false) {
   const listeners = {};
+  // Every listener of an event (`listeners` keeps the last one only).
+  const allListeners = {};
   const calls = [];
   const sockets = [];
-  const event = name => ({addListener: fn => { listeners[name] = fn; }});
+  const event = name => ({addListener: fn => { listeners[name] = fn; (allListeners[name] ||= []).push(fn); }});
   const tabs = new Map([
     [1, {id: 1, title: 'Shared', url: 'https://one.example/', incognito: false}],
     [2, {id: 2, title: 'Private', url: 'https://two.example/', incognito: true}],
@@ -163,7 +165,7 @@ function harness(firefox = false, stored = {shareAll: false}, userAgent = '', se
     return socket;
   }
   const flush = () => new Promise(resolve => setImmediate(resolve));
-  return {listeners, calls, sockets, tabs, message, pair, flush, api, menu, tabValues, nativePorts, context};
+  return {listeners, allListeners, calls, sockets, tabs, message, pair, flush, api, menu, tabValues, nativePorts, context};
 }
 
 test('setup tab can manage sharing, but other extension pages cannot', async () => {
@@ -1037,6 +1039,33 @@ test('the local tab API runs commands, private windows included', async () => {
   assert.equal(byId[3].ok, false);
   assert.equal(byId[4].ok, true);
   assert.ok(Number.isSafeInteger(byId[4].tab));
+});
+test('the local tab API force-closes past a beforeunload confirmation on Chromium', async () => {
+  const h = harness(false, {shareAll: false, localApi: true});
+  await h.flush();
+  await h.flush();
+  const port = h.nativePorts.find(p => p.name === LOCAL_HOST);
+  port.posted.length = 0;
+  port.receive({type: 'command', id: 1, action: 'close', tab: 4, force: true});
+  await h.flush();
+  await h.flush();
+  const result = port.posted.find(m => m.type === 'result' && m.id === 1);
+  assert.equal(result.ok, true, result.error);
+  assert.ok(!h.tabs.has(4));
+  assert.ok(h.calls.some(c => c[0] === 'attach' && c[1].tabId === 4));
+  assert.ok(h.calls.some(c => c[0] === 'cdp' && c[1].tabId === 4 && c[2] === 'Page.enable'));
+  const fire = (tabId, params) => { for (const fn of h.allListeners.cdpEvent) fn({tabId}, 'Page.javascriptDialogOpening', params); };
+  fire(4, {type: 'beforeunload'});
+  fire(4, {type: 'alert'});
+  fire(1, {type: 'beforeunload'});
+  const accepted = h.calls.filter(c => c[0] === 'cdp' && c[2] === 'Page.handleJavaScriptDialog');
+  assert.deepEqual(accepted.map(c => [c[1].tabId, c[3].accept]), [[4, true]]);
+  // Without force: no debugger.
+  h.calls.length = 0;
+  port.receive({type: 'command', id: 2, action: 'close', tab: 3});
+  await h.flush();
+  assert.ok(!h.tabs.has(3));
+  assert.ok(!h.calls.some(c => c[0] === 'attach'));
 });
 test('the local tab API reads text, screenshots and (Firefox: raster) PDFs, private tabs too', async () => {
   const h = harness(true, {shareAll: false, localApi: true});

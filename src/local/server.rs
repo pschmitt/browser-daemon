@@ -484,6 +484,7 @@ fn known_tab(app: &App, id: &str) -> Result<(String, i64), Failure> {
         .ok_or_else(not_found)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn tab_action(
     app: App,
     peer: Peer,
@@ -492,15 +493,26 @@ async fn tab_action(
     headers: HeaderMap,
     id: String,
     action: &str,
+    force: bool,
 ) -> Response {
     if let Some(res) = app.reject(&headers, "tabs:control", &peer, &method, &uri) {
         return res;
+    }
+    // Closing past a "Leave site?" confirmation drives the browser's debugger.
+    if force {
+        if let Some(res) = app.reject(&headers, "tabs:debug", &peer, &method, &uri) {
+            return res;
+        }
     }
     let (client, tab) = match known_tab(&app, &id) {
         Ok(found) => found,
         Err(failure) => return respond(failure),
     };
-    match command(&app, &client, json!({"action": action, "tab": tab})).await {
+    let mut message = json!({"action": action, "tab": tab});
+    if force {
+        message["force"] = json!(true);
+    }
+    match command(&app, &client, message).await {
         Ok(_) => Json(json!({"ok": true, "id": id})).into_response(),
         Err(failure) => respond(failure),
     }
@@ -514,7 +526,7 @@ async fn activate_tab(
     headers: HeaderMap,
     UrlPath(id): UrlPath<String>,
 ) -> Response {
-    tab_action(app, peer, method, uri, headers, id, "activate").await
+    tab_action(app, peer, method, uri, headers, id, "activate", false).await
 }
 
 async fn close_tab(
@@ -524,8 +536,16 @@ async fn close_tab(
     uri: Uri,
     headers: HeaderMap,
     UrlPath(id): UrlPath<String>,
+    Query(query): Query<CloseQuery>,
 ) -> Response {
-    tab_action(app, peer, method, uri, headers, id, "close").await
+    tab_action(app, peer, method, uri, headers, id, "close", query.force).await
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CloseQuery {
+    /// Accept the page's "Leave site?" confirmation (Chromium; `tabs:debug`).
+    #[serde(default)]
+    force: bool,
 }
 
 #[derive(Debug, Deserialize)]
