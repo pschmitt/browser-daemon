@@ -62,9 +62,13 @@ pub async fn bridge_websockets(
                     if ownership.is_some() {
                         ownership_tap.lock().unwrap().request(text.as_str());
                     }
-                    if let Some(c) = downloads.lock().unwrap().as_mut() {
-                        c.note(text.as_str());
-                    }
+                    let text = match downloads.lock().unwrap().as_mut() {
+                        Some(c) => {
+                            c.note(text.as_str());
+                            c.rewrite(text.as_str()).map_or(text, Into::into)
+                        }
+                        None => text,
+                    };
                     if frame_tx.is_some() {
                         targets.lock().unwrap().request(text.as_str());
                     }

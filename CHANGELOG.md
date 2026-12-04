@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+### Fixed
+
+* Downloads started by an automation client (Playwright, the MCP's
+  `browser_*` tools) no longer get cancelled at once. The client's download
+  folder is on its own machine and the browser could not write to it; the
+  daemon now points it at the session's download folder, so the file is
+  listed and can be saved with `browser-daemon session download`.
+
+### Changed
+
+* Updated the Rust dependencies.
+
 ## [0.23.11] - 2026-12-03
 
 ### Added

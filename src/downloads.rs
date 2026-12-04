@@ -302,6 +302,28 @@ impl Claim {
             debug!(session_id = %self.sd.session, "A client set its own download behaviour");
         }
     }
+
+    /// The command to forward instead, when it sets a download folder: the
+    /// session's own. The client names a folder on its own machine (Playwright:
+    /// its artifacts directory), which the browser cannot write to, so Chromium
+    /// cancelled every download at once. In the session's folder the file is
+    /// kept, listed and served like the daemon's own downloads.
+    pub fn rewrite(&self, text: &str) -> Option<String> {
+        if !sets_download_behavior(text) {
+            return None;
+        }
+        let mut v: Value = serde_json::from_str(text).ok()?;
+        let dir = json!(self.sd.dir);
+        let p = v.get_mut("params")?;
+        if p.get("downloadPath").is_some() {
+            p["downloadPath"] = dir;
+        } else if p["downloadBehavior"].get("destinationFolder").is_some() {
+            p["downloadBehavior"]["destinationFolder"] = dir;
+        } else {
+            return None;
+        }
+        Some(v.to_string())
+    }
 }
 
 impl Drop for Claim {
@@ -826,6 +848,42 @@ mod tests {
         assert!(sets_download_behavior(
             r#"{"id":4,"method":"browser.setDownloadBehavior","params":{}}"#
         ));
+    }
+
+    #[test]
+    fn a_clients_download_folder_becomes_the_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Arc::new(sd(dir.path()));
+        let c = Claim::new(s.clone());
+        let want = json!(s.dir);
+        let cdp: Value = serde_json::from_str(
+            &c.rewrite(r#"{"id":2,"method":"Browser.setDownloadBehavior","params":{"behavior":"allowAndName","downloadPath":"/tmp/playwright-artifacts-x","eventsEnabled":true}}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cdp["params"]["downloadPath"], want);
+        assert_eq!(
+            cdp["params"]["behavior"], "allowAndName",
+            "the rest is kept"
+        );
+        assert_eq!(cdp["id"], 2);
+        let bidi: Value = serde_json::from_str(
+            &c.rewrite(r#"{"id":3,"method":"browser.setDownloadBehavior","params":{"downloadBehavior":{"type":"allowed","destinationFolder":"/home/u/x"}}}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            bidi["params"]["downloadBehavior"]["destinationFolder"],
+            want
+        );
+        assert!(c
+            .rewrite(
+                r#"{"id":4,"method":"Browser.setDownloadBehavior","params":{"behavior":"deny"}}"#
+            )
+            .is_none());
+        assert!(c
+            .rewrite(r#"{"id":5,"method":"Page.navigate","params":{"downloadPath":"/x"}}"#)
+            .is_none());
     }
 
     #[test]
