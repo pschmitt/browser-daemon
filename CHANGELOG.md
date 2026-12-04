@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.23.12] - 2026-12-04
+
 ### Fixed
 
 * Downloads started by an automation client (Playwright, the MCP's
