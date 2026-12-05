@@ -2,6 +2,34 @@
 
 ## [Unreleased]
 
+### Added
+
+* `browser_shared_command` has a `select` action that picks an option of a
+  native `<select>` (by value, label or index) and fires `input` and `change`.
+  Arrow keys and typing on a focused `<select>` now change it too.
+* `click`, `type` and `select` on a shared tab take a target instead of a point:
+  `selector`, `name` (accessible name, label or text) or a snapshot's `element`,
+  with `frame` for an iframe; selectors and names are also found in frames.
+* `show_inputs: true` on a shared screenshot shows ordinary filled fields;
+  credentials stay censored.
+* `browser_shared_nodes` filters by browser `name` and tab `url`.
+
+### Changed
+
+* Shared-tab snapshots list each frame once and are capped at 150 elements and
+  8000 characters by default (`visible`, `frame`, `limit`, `text` narrow them);
+  elements carry their snapshot index, id and `<select>` options. Chromium gets
+  the same snapshot instead of the accessibility tree.
+* `browser_shared_nodes` leaves favicons out unless `favicons: true`.
+* The shared screenshot reply states the scale between image and CSS pixels.
+
+### Fixed
+
+* `browser_shared_command` refuses unknown arguments and params (such as a
+  `frame` outside `params`) instead of ignoring them and reporting success.
+* Shared-tab errors say what failed, e.g. that `evaluate` needs the Firefox
+  companion, instead of a generic "permission was denied" message.
+
 ## [0.23.12] - 2026-12-04
 
 ### Fixed

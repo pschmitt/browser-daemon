@@ -537,8 +537,12 @@ fn own_tools_with(
     ];
     tools.push(json!({
         "name": "browser_shared_nodes",
-        "description": "List temporary browsers registered through the Browser Daemon Node extension across the mesh. Only tabs explicitly shared by their owner appear. These are the user's real signed-in tabs. Use browser_shared_command to view or control them; browser_use still selects managed browsers.",
-        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
+        "description": "List temporary browsers registered through the Browser Daemon Node extension across the mesh. Only tabs explicitly shared by their owner appear. These are the user's real signed-in tabs. Use browser_shared_command to view or control them; browser_use still selects managed browsers. Narrow the list with `name` and `url`; favicons are left out unless `favicons` is true.",
+        "inputSchema": {"type": "object", "properties": {
+            "name": {"type": "string", "description": "Only browsers whose name, browser kind or UUID contains this (case-insensitive), e.g. \"firefox\"."},
+            "url": {"type": "string", "description": "Only tabs whose address or title contains this (case-insensitive); browsers without such a tab are left out."},
+            "favicons": {"type": "boolean", "description": "Include the tabs' favicons (large; default false)."}
+        }, "additionalProperties": false},
         "annotations": {"title": "Shared browsers", "readOnlyHint": true}
     }));
     tools.push(json!({
@@ -553,14 +557,15 @@ fn own_tools_with(
     }));
     tools.push(json!({
         "name": "browser_shared_command",
-        "description": "View or control a tab from browser_shared_nodes. Screenshot/snapshot work with view permission; other actions need the owner's separate control grant. Navigation ends sharing, including reload. Actions: screenshot, snapshot, click {x,y} or {selector}, type {text,selector?}, key {key}, scroll {x,y}, navigate {url}, back, forward, reload, focus, close. Chromium also supports cdp {method,params} for allowed Runtime/DOM/Input/Accessibility methods. No browser-wide CDP. Firefox's optional native companion provides trusted input and evaluate {script,args?} (a script body executed in the content context); without it, input uses DOM actions. Do not type credentials here: arguments and results are logged. Access ends on local stop, navigation, expiry or disconnect.",
+        "description": "View or control a tab from browser_shared_nodes. Screenshot/snapshot work with view permission; other actions need the owner's separate control grant. Navigation ends sharing, including reload. Action arguments go in `params`, e.g. {\"action\": \"click\", \"params\": {\"x\": 120, \"y\": 340}} or {\"action\": \"select\", \"params\": {\"name\": \"Country\", \"label\": \"France\"}}; unknown arguments are refused. Actions (params): screenshot; snapshot {frame?, visible?, limit?, text?}; click {x,y} or a target; type {text} into a target or the focused field; select {value | label | index} on a target <select>; key {key, modifiers?}; scroll {x,y} (offsets) or {x,y,deltaX,deltaY} (wheel at a point); navigate {url}; back; forward; reload; focus; close. A target is one of `selector` (CSS), `name` (accessible name, label, visible text or placeholder; exact match preferred) or `element` (the `i` of an element in a snapshot), with `frame` (a frame id from the snapshot) to pick an iframe; without `frame`, selector and name search the top document first, then its frames. Prefer targets over points: pages scroll between steps. Points (x,y) are CSS px of the top-level viewport, not screenshot pixels: the screenshot reply gives the scale. Snapshot elements list tag, role, name, id, type, select options and rect (CSS px relative to their own frame's viewport); by default up to 150 elements and 8000 characters of text per call, without duplicates; `visible: true` keeps only elements in the viewport, `frame` one frame, `text: false` drops the page text. Chromium also supports cdp {method,params} for allowed Runtime/DOM/Input/Accessibility methods. No browser-wide CDP. Firefox's optional native companion provides trusted input and evaluate {script,args?} (a script body executed in the content context); without it, input uses DOM actions and evaluate is unavailable. Do not type credentials here: arguments and results are logged. Access ends on local stop, navigation, expiry or disconnect.",
         "inputSchema": {"type": "object", "properties": {
             "daemon": {"type": "string", "description": "Hosting daemon from browser_shared_nodes; omit for the local daemon."},
             "browser": {"type": "string", "description": "Temporary browser UUID."},
             "tab": {"type": "integer", "minimum": 0},
-            "action": {"type": "string", "enum": ["screenshot", "snapshot", "click", "type", "key", "scroll", "navigate", "back", "forward", "reload", "focus", "close", "cdp", "evaluate"]},
-            "params": {"type": "object"},
+            "action": {"type": "string", "enum": ["screenshot", "snapshot", "click", "type", "select", "key", "scroll", "navigate", "back", "forward", "reload", "focus", "close", "cdp", "evaluate"]},
+            "params": {"type": "object", "description": "The action's arguments, e.g. {\"x\": 120, \"y\": 340}, {\"name\": \"Continue\"}, {\"selector\": \"#zip\", \"text\": \"75001\"} or {\"frame\": 12, \"element\": 7, \"value\": \"FR\"}."},
             "censor": {"type": "array", "items": {"type": "string", "enum": ["passwords", "cards", "otp", "secrets", "inputs", "emails"]}, "description": "screenshot only: black out these kinds of content (default: passwords, cards, otp, secrets, inputs; emails is opt-in)."},
+            "show_inputs": {"type": "boolean", "description": "screenshot only: do not black out ordinary filled inputs (names, dates, addresses), to check what was typed. Passwords, cards, one-time codes and this session's secrets stay hidden."},
             "unsafe": {"type": "boolean", "description": "screenshot only: do not censor (the image may show passwords, card numbers and other credentials). Use only when the censored screenshot gets in the way of the task; the user's server may refuse it."}
         }, "required": ["browser", "tab", "action"], "additionalProperties": false},
         "annotations": {"title": "Shared browser action", "readOnlyHint": false}
@@ -1113,7 +1118,7 @@ impl State {
         let name = name.as_str();
         let args = params.get("arguments").cloned().unwrap_or(Value::Null);
         match name {
-            "browser_shared_nodes" => Ok(match self.shared_nodes().await {
+            "browser_shared_nodes" => Ok(match self.shared_nodes(&args).await {
                 Ok(value) => text_result(value.to_string(), false),
                 Err(error) => text_result(error, true),
             }),
@@ -1132,7 +1137,11 @@ impl State {
                         } else {
                             "image/jpeg"
                         };
-                        json!({"content": [{"type": "image", "mimeType": mime, "data": data}]})
+                        let mut content = vec![json!({"type": "image", "mimeType": mime, "data": data})];
+                        if let Some(note) = shared_screenshot_scale(data, &value["result"]) {
+                            content.push(json!({"type": "text", "text": note}));
+                        }
+                        json!({ "content": content })
                     } else {
                         text_result(value.to_string(), value["error"].is_string())
                     }
@@ -2082,7 +2091,14 @@ impl State {
             .map_err(|_| "Invalid shared browser response".to_string())
     }
 
-    async fn shared_nodes(&self) -> Result<Value, String> {
+    async fn shared_nodes(&self, args: &Value) -> Result<Value, String> {
+        let filter = SharedNodesFilter::parse(args)?;
+        let mut report = self.shared_nodes_raw().await?;
+        filter.apply(&mut report);
+        Ok(report)
+    }
+
+    async fn shared_nodes_raw(&self) -> Result<Value, String> {
         let overview = self.overview().await?;
         let mut daemons = vec![(overview.local_node.name.clone(), "/api".to_string())];
         daemons.extend(
@@ -2172,6 +2188,7 @@ impl State {
             .filter(|n| *n <= u32::MAX as u64)
             .ok_or("Expected a tab ID")?;
         let action = args["action"].as_str().ok_or("Expected an action")?;
+        check_shared_args(args, action)?;
         let prefix = match args["daemon"].as_str().filter(|s| !s.is_empty()) {
             Some(daemon) => {
                 let overview = self.overview().await?;
@@ -2193,8 +2210,16 @@ impl State {
                 .get("censor")
                 .filter(|c| !c.is_null())
                 .or(params.get("censor"));
+            let show_inputs = match &args["show_inputs"] {
+                Value::Null | Value::Bool(false) => false,
+                Value::Bool(true) if self.censor_screenshots => return Err(
+                    "Filled inputs are always censored on this server (--censor-screenshots): leave out `show_inputs`.".into(),
+                ),
+                Value::Bool(true) => true,
+                _ => return Err("`show_inputs` is true or false".into()),
+            };
             let filled = self.filled.lock().unwrap().clone();
-            if let Some((cats, secrets)) = shared_censor(given, force, &filled)? {
+            if let Some((cats, secrets)) = shared_censor(given, force, show_inputs, &filled)? {
                 params["censor"] = json!(cats);
                 if let Some(secrets) = secrets {
                     params["secrets"] = json!(secrets);
@@ -4064,8 +4089,225 @@ return 'BDSHOT:' + JSON.stringify({ mime: P.type === 'png' ? 'image/png' : 'imag
 
 /// The numbers of the elements (from `TEXTS_JS`) whose text holds a secret.
 /// What a shared tab's screenshot is asked to hide: the categories (`given`,
-/// plus all defaults when `force`) and, with `secrets` among them, the values
-/// filled in this session. None: no censoring asked for.
+/// plus all defaults when `force`, without `inputs` when `show_inputs`) and,
+/// with `secrets` among them, the values filled in this session. None: no
+/// censoring asked for.
+/// Top-level arguments of browser_shared_command, and the `params` each action takes.
+const SHARED_ARGS: [&str; 8] = [
+    "daemon",
+    "browser",
+    "tab",
+    "action",
+    "params",
+    "censor",
+    "unsafe",
+    "show_inputs",
+];
+const SHARED_LOCATOR: [&str; 4] = ["selector", "name", "element", "frame"];
+
+fn shared_action_params(action: &str) -> Option<&'static [&'static str]> {
+    Some(match action {
+        "screenshot" => &["censor"],
+        "snapshot" => &["frame", "visible", "limit", "text"],
+        "click" => &[
+            "x",
+            "y",
+            "selector",
+            "name",
+            "element",
+            "frame",
+            "button",
+            "clickCount",
+            "modifiers",
+        ],
+        "type" => &["text", "selector", "name", "element", "frame"],
+        "select" => &[
+            "selector", "name", "element", "frame", "value", "label", "index",
+        ],
+        "key" => &["key", "modifiers"],
+        "scroll" => &["x", "y", "deltaX", "deltaY"],
+        "navigate" => &["url"],
+        "back" | "forward" | "reload" | "focus" | "close" => &[],
+        "cdp" => &["method", "params"],
+        "evaluate" => &["script", "args"],
+        _ => return None,
+    })
+}
+
+/// Refuses what the browser would silently ignore: an unknown action, unknown
+/// top-level arguments (action arguments belong in `params`) or unknown params.
+fn check_shared_args(args: &Value, action: &str) -> Result<(), String> {
+    let allowed = shared_action_params(action)
+        .ok_or_else(|| format!("Unknown action `{action}` for a shared tab"))?;
+    let Some(top) = args.as_object() else {
+        return Err("Expected an object of arguments".into());
+    };
+    let unknown: Vec<&str> = top
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !SHARED_ARGS.contains(k))
+        .collect();
+    if !unknown.is_empty() {
+        let hint = if unknown.iter().all(|k| allowed.contains(k)) {
+            format!(
+                " Put action arguments in `params`, e.g. {{\"action\": \"{action}\", \"params\": {{\"{}\": ...}}}}.",
+                unknown[0]
+            )
+        } else {
+            String::new()
+        };
+        return Err(format!(
+            "Unknown argument(s) {}.{hint}",
+            unknown
+                .iter()
+                .map(|k| format!("`{k}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    match args.get("params") {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::Object(params)) => {
+            let unknown: Vec<String> = params
+                .keys()
+                .filter(|k| !allowed.contains(&k.as_str()))
+                .map(|k| format!("`{k}`"))
+                .collect();
+            if !unknown.is_empty() {
+                let takes = if allowed.is_empty() {
+                    "no params".to_string()
+                } else {
+                    allowed
+                        .iter()
+                        .map(|k| format!("`{k}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                return Err(format!(
+                    "`{action}` does not take {}; it takes {takes}.",
+                    unknown.join(", ")
+                ));
+            }
+            let located = SHARED_LOCATOR
+                .iter()
+                .filter(|k| *k != &"frame" && params.contains_key(**k))
+                .count();
+            if located > 1 {
+                return Err("Give one of `selector`, `name` or `element`.".into());
+            }
+            if action == "select"
+                && ["value", "label", "index"]
+                    .iter()
+                    .filter(|k| params.contains_key(**k))
+                    .count()
+                    != 1
+            {
+                return Err("`select` takes one of `value`, `label` or `index`.".into());
+            }
+            Ok(())
+        }
+        Some(_) => Err("`params` is an object".into()),
+    }
+}
+
+/// How screenshot pixels map to the CSS pixels that click and scroll take.
+fn shared_screenshot_scale(data: &str, result: &Value) -> Option<String> {
+    use base64::Engine as _;
+    let (width, height) = (result["width"].as_f64()?, result["height"].as_f64()?);
+    if width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .ok()?;
+    let (w, h) = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()?;
+    let scale = f64::from(w) / width;
+    Some(format!(
+        "Image {w}x{h} px of a {width:.0}x{height:.0} CSS px viewport (scale {scale:.3}). \
+click and scroll take CSS px of the top-level viewport: divide image coordinates by {scale:.3}. \
+Or target elements instead of points: params {{\"name\": \"...\"}}, {{\"selector\": \"...\"}} or {{\"frame\": F, \"element\": N}} from a snapshot."
+    ))
+}
+
+/// Narrows browser_shared_nodes: browsers by name, tabs by address or title, and
+/// favicons only when asked for.
+struct SharedNodesFilter {
+    name: Option<String>,
+    url: Option<String>,
+    favicons: bool,
+}
+
+impl SharedNodesFilter {
+    fn parse(args: &Value) -> Result<Self, String> {
+        let text = |key: &str| -> Result<Option<String>, String> {
+            match &args[key] {
+                Value::Null => Ok(None),
+                Value::String(s) if s.is_empty() => Ok(None),
+                Value::String(s) => Ok(Some(s.to_lowercase())),
+                _ => Err(format!("`{key}` is a string")),
+            }
+        };
+        if let Some(obj) = args.as_object() {
+            if let Some(k) = obj
+                .keys()
+                .find(|k| !["name", "url", "favicons"].contains(&k.as_str()))
+            {
+                return Err(format!(
+                    "Unknown argument `{k}`: browser_shared_nodes takes name, url and favicons"
+                ));
+            }
+        }
+        Ok(Self {
+            name: text("name")?,
+            url: text("url")?,
+            favicons: match &args["favicons"] {
+                Value::Null => false,
+                Value::Bool(b) => *b,
+                _ => return Err("`favicons` is true or false".into()),
+            },
+        })
+    }
+
+    fn apply(&self, report: &mut Value) {
+        let has = |v: &Value, needle: &str| {
+            v.as_str()
+                .is_some_and(|s| s.to_lowercase().contains(needle))
+        };
+        for daemon in report["daemons"].as_array_mut().into_iter().flatten() {
+            let Some(nodes) = daemon["nodes"].as_array_mut() else {
+                continue;
+            };
+            if let Some(name) = &self.name {
+                nodes.retain(|n| {
+                    has(&n["name"], name) || has(&n["browser"], name) || has(&n["id"], name)
+                });
+            }
+            for node in nodes.iter_mut() {
+                let Some(tabs) = node["tabs"].as_array_mut() else {
+                    continue;
+                };
+                if let Some(url) = &self.url {
+                    tabs.retain(|t| has(&t["url"], url) || has(&t["title"], url));
+                }
+                if !self.favicons {
+                    for tab in tabs.iter_mut() {
+                        if let Some(tab) = tab.as_object_mut() {
+                            tab.remove("favicon");
+                        }
+                    }
+                }
+            }
+            if self.url.is_some() {
+                nodes.retain(|n| n["tabs"].as_array().is_some_and(|t| !t.is_empty()));
+            }
+        }
+    }
+}
+
 /// Whether a shared tab's screenshot is censored (it is, unless the agent
 /// passes `unsafe: true`); an error when `unsafe` is not allowed.
 fn shared_screenshot_censored(unsafe_arg: &Value, no_unsafe: bool) -> Result<bool, String> {
@@ -4085,6 +4327,7 @@ type SharedCensor = (Vec<&'static str>, Option<Vec<String>>);
 fn shared_censor(
     given: Option<&Value>,
     force: bool,
+    show_inputs: bool,
     filled: &[String],
 ) -> Result<Option<SharedCensor>, String> {
     let mut cats = match given {
@@ -4101,7 +4344,7 @@ fn shared_censor(
     }
     if force {
         for c in Censor::DEFAULT {
-            if !cats.contains(&c) {
+            if !cats.contains(&c) && !(show_inputs && c == Censor::Inputs) {
                 cats.push(c);
             }
         }
@@ -5002,13 +5245,13 @@ mod tests {
         for arg in [Value::Null, json!(false)] {
             let force = shared_screenshot_censored(&arg, false).unwrap();
             assert!(force);
-            let (cats, secrets) = shared_censor(None, force, &filled).unwrap().unwrap();
+            let (cats, secrets) = shared_censor(None, force, false, &filled).unwrap().unwrap();
             assert_eq!(cats, ["passwords", "cards", "otp", "secrets", "inputs"]);
             assert_eq!(secrets, Some(vec!["SuperSecret123".to_string()]));
         }
         let force = shared_screenshot_censored(&json!(true), false).unwrap();
         assert!(!force);
-        assert_eq!(shared_censor(None, force, &filled), Ok(None));
+        assert_eq!(shared_censor(None, force, false, &filled), Ok(None));
         assert!(shared_screenshot_censored(&json!(true), true).is_err());
         assert_eq!(shared_screenshot_censored(&json!(false), true), Ok(true));
         assert_eq!(shared_screenshot_censored(&Value::Null, true), Ok(true));
@@ -5016,26 +5259,90 @@ mod tests {
     }
 
     #[test]
+    fn shared_command_refuses_what_it_would_ignore() {
+        let ok = |v: Value| check_shared_args(&v, v["action"].as_str().unwrap());
+        assert!(ok(
+            json!({"browser": "b", "tab": 1, "action": "click", "params": {"x": 1, "y": 2}})
+        )
+        .is_ok());
+        assert!(ok(json!({"browser": "b", "tab": 1, "action": "click", "params": {"name": "OK", "frame": 3}})).is_ok());
+        assert!(ok(json!({"browser": "b", "tab": 1, "action": "select", "params": {"selector": "#c", "label": "France"}})).is_ok());
+        assert!(
+            ok(json!({"browser": "b", "tab": 1, "action": "screenshot", "show_inputs": true}))
+                .is_ok()
+        );
+        let top = ok(json!({"browser": "b", "tab": 1, "action": "click", "frame": 3, "x": 1}))
+            .unwrap_err();
+        assert!(
+            top.contains("`frame`") && top.contains("in `params`"),
+            "{top}"
+        );
+        let param =
+            ok(json!({"browser": "b", "tab": 1, "action": "click", "params": {"txt": "OK"}}))
+                .unwrap_err();
+        assert!(param.contains("`txt`"), "{param}");
+        assert!(ok(json!({"browser": "b", "tab": 1, "action": "click", "params": {"name": "a", "selector": "b"}})).is_err());
+        assert!(
+            ok(json!({"browser": "b", "tab": 1, "action": "select", "params": {"name": "a"}}))
+                .is_err()
+        );
+        assert!(ok(json!({"browser": "b", "tab": 1, "action": "select", "params": {"name": "a", "value": "x", "index": 1}})).is_err());
+        assert!(
+            ok(json!({"browser": "b", "tab": 1, "action": "reload", "params": {"url": "x"}}))
+                .is_err()
+        );
+        assert!(ok(json!({"browser": "b", "tab": 1, "action": "hover"})).is_err());
+    }
+
+    #[test]
+    fn shared_nodes_filter_and_drop_favicons() {
+        let mut report = json!({"daemons": [{"daemon": "d", "nodes": [
+            {"name": "gk4-firefox", "browser": "firefox", "id": "u1", "tabs": [
+                {"url": "https://impots.gouv.fr/x", "title": "Impots", "favicon": "data:image/png;base64,AAAA"},
+                {"url": "https://example.org", "title": "Example", "favicon": "data:x"}]},
+            {"name": "ge2-chromium", "browser": "chromium", "id": "u2", "tabs": [
+                {"url": "https://impots.gouv.fr/y", "title": "Other"}]}]}]});
+        let filter =
+            SharedNodesFilter::parse(&json!({"name": "FIREFOX", "url": "impots"})).unwrap();
+        filter.apply(&mut report);
+        let nodes = report["daemons"][0]["nodes"].as_array().unwrap();
+        assert_eq!(nodes.len(), 1);
+        let tabs = nodes[0]["tabs"].as_array().unwrap();
+        assert_eq!(tabs.len(), 1);
+        assert!(tabs[0].get("favicon").is_none());
+        assert!(SharedNodesFilter::parse(&json!({"browser": "x"})).is_err());
+    }
+
+    #[test]
+    fn shared_screenshots_can_show_ordinary_inputs() {
+        let (cats, _) = shared_censor(None, true, true, &[]).unwrap().unwrap();
+        assert_eq!(cats, ["passwords", "cards", "otp", "secrets"]);
+    }
+
+    #[test]
     fn shared_screenshots_are_censored_when_asked_or_forced() {
         let filled = vec!["SuperSecret123".to_string(), "ab".to_string()];
-        assert_eq!(shared_censor(None, false, &filled), Ok(None));
-        let (cats, secrets) = shared_censor(None, true, &filled).unwrap().unwrap();
+        assert_eq!(shared_censor(None, false, false, &filled), Ok(None));
+        let (cats, secrets) = shared_censor(None, true, false, &filled).unwrap().unwrap();
         assert_eq!(cats, ["passwords", "cards", "otp", "secrets", "inputs"]);
         assert_eq!(secrets, Some(vec!["SuperSecret123".to_string()]));
         // An empty list cannot turn it off when forced, nor asks for it when not.
-        assert!(shared_censor(Some(&json!([])), true, &filled)
+        assert!(shared_censor(Some(&json!([])), true, false, &filled)
             .unwrap()
             .is_some());
-        assert_eq!(shared_censor(Some(&json!([])), false, &filled), Ok(None));
-        let (cats, secrets) = shared_censor(Some(&json!(["emails"])), false, &filled)
+        assert_eq!(
+            shared_censor(Some(&json!([])), false, false, &filled),
+            Ok(None)
+        );
+        let (cats, secrets) = shared_censor(Some(&json!(["emails"])), false, false, &filled)
             .unwrap()
             .unwrap();
         assert_eq!(cats, ["emails"]);
         assert_eq!(secrets, None);
-        let (cats, _) = shared_censor(Some(&json!(["emails"])), true, &filled)
+        let (cats, _) = shared_censor(Some(&json!(["emails"])), true, false, &filled)
             .unwrap()
             .unwrap();
         assert_eq!(cats.len(), 6);
-        assert!(shared_censor(Some(&json!(["faces"])), true, &filled).is_err());
+        assert!(shared_censor(Some(&json!(["faces"])), true, false, &filled).is_err());
     }
 }

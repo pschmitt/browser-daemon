@@ -641,8 +641,8 @@ fn valid_command(command: &Command, control: bool) -> bool {
                         .as_str()
                         .is_some_and(|group| valid_tab_group(Some(group))))
         }
-        "click" | "type" | "key" | "scroll" | "reload" | "back" | "forward" | "focus" | "close"
-        | "evaluate" => true,
+        "click" | "type" | "select" | "key" | "scroll" | "reload" | "back" | "forward"
+        | "focus" | "close" | "evaluate" => true,
         "move" => command.params["index"]
             .as_u64()
             .is_some_and(|i| i <= u32::MAX as u64),
@@ -2321,6 +2321,7 @@ mod tests {
             "snapshot",
             "navigate",
             "type",
+            "select",
             "cdp",
             "evaluate",
             "focus",

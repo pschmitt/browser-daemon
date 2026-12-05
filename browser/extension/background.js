@@ -1207,6 +1207,11 @@ function installDomRoute(token) {
   setTimeout(() => routes.delete(token), 2500);
   return {url};
 }
+// A shared-tab action aimed at an element (and maybe a frame) rather than a point.
+function hasTarget(params) {
+  return typeof params.selector === 'string' || typeof params.name === 'string' ||
+    Number.isInteger(params.element) || params.frame !== undefined;
+}
 const domRoutes = new Map();
 async function domAction(tab, action, params, grant) {
   const token = crypto.randomUUID();
@@ -1215,24 +1220,53 @@ async function domAction(tab, action, params, grant) {
   if (!permittedNow()) throw new ShimError('Sharing ended.');
   const permitted = frames.filter(frame => safeURL(frame.result?.url));
   if (action === 'snapshot') {
-    const results = await Promise.all(permitted.slice(0, 32).map(frame => api.scripting.executeScript({target: {tabId: tab, frameIds: [frame.frameId]},
-      func: pageAction, args: [action, params, new URL(frame.result.url).origin, token]})));
-    const snapshots = results.flat().map(frame => ({frame: frame.frameId, ...frame.result}));
-    let textBudget = 100000, elementBudget = 400;
+    const wanted = params.frame === undefined ? permitted : permitted.filter(frame => frame.frameId === params.frame);
+    if (!wanted.length) throw new ShimError('No such frame: take a new snapshot.');
+    const results = await Promise.all(wanted.slice(0, 32).map(frame => api.scripting.executeScript({target: {tabId: tab, frameIds: [frame.frameId]},
+      func: pageAction, args: [action, params, new URL(frame.result.url).origin, token]}).catch(() => [])));
+    const snapshots = results.flat().filter(frame => frame?.result).map(frame => ({frame: frame.frameId, ...frame.result}));
+    // One copy of each frame, within a budget: a whole page's text and every
+    // element of every frame would cost an agent tens of thousands of tokens.
+    let textBudget = 8000, elementBudget = Number.isInteger(params.limit) ? Math.max(1, Math.min(400, params.limit)) : 150;
+    let truncated = false;
     snapshots.sort((a, b) => a.frame - b.frame);
     for (const frame of snapshots) {
+      if ((frame.text || '').length > textBudget || (frame.elements || []).length > elementBudget) truncated = true;
       frame.text = (frame.text || '').slice(0, textBudget);
       frame.elements = (frame.elements || []).slice(0, elementBudget);
       textBudget -= frame.text.length;
       elementBudget -= frame.elements.length;
+      if (frame.frame !== 0) delete frame.title;
+      if (!frame.text) delete frame.text;
     }
-    return {...snapshots.find(frame => frame.frame === 0), frames: snapshots};
+    const top = snapshots.find(frame => frame.frame === 0);
+    return {title: top?.title ?? '', url: top?.url ?? '', frames: snapshots.map(({title, ...frame}) => frame),
+      ...(truncated ? {truncated: true, hint: 'Narrow it with params visible: true, frame, limit or text: false.'} : {})};
+  }
+  if (['click', 'type', 'select'].includes(action) && (hasTarget(params) || action === 'select')) {
+    let frame;
+    if (params.frame !== undefined) {
+      frame = permitted.find(f => f.frameId === params.frame);
+      if (!frame) throw new ShimError('No such frame: take a new snapshot.');
+    } else if (Number.isInteger(params.element)) {
+      frame = permitted.find(f => f.frameId === 0);
+    } else {
+      // The top document first, then its frames in order.
+      const ordered = [...permitted].sort((a, b) => a.frameId - b.frameId).slice(0, 32);
+      const probes = await Promise.all(ordered.map(f => api.scripting.executeScript({target: {tabId: tab, frameIds: [f.frameId]},
+        func: pageAction, args: ['locate', params, new URL(f.result.url).origin, token]}).then(r => r[0]?.result?.found === true, () => false)));
+      frame = ordered[probes.indexOf(true)];
+    }
+    if (!frame) throw new ShimError('Element not found in the page or its frames.');
+    if (!permittedNow()) throw new ShimError('Sharing ended.');
+    return (await api.scripting.executeScript({target: {tabId: tab, frameIds: [frame.frameId]}, func: pageAction,
+      args: [action, params, new URL(frame.result.url).origin, token]}))[0]?.result;
   }
   const point = !params.selector && ['click', 'pointerMove', 'scroll'].includes(action) &&
     Number.isFinite(params.x) && Number.isFinite(params.y);
   // Selector actions deliberately address the main document; point and keyboard
   // actions follow the embedded frame under the pointer or holding focus.
-  if (params.selector || action === 'scroll' && !Number.isFinite(params.deltaY)) {
+  if (action === 'scroll' && !Number.isFinite(params.deltaY)) {
     return (await api.scripting.executeScript({target: {tabId: tab}, func: pageAction,
       args: [action, params, grant.origin, token]}))[0]?.result;
   }
@@ -1276,14 +1310,105 @@ function pageAction(action, params, expectedOrigin, documentToken) {
     }
     return target;
   };
+  // The elements a snapshot numbers (`i`) and a target's `element` picks: the same
+  // query in the same document gives the same order.
+  const candidates = () => [...document.querySelectorAll('a[href],button,input:not([type="hidden"]),textarea,select,summary,label,' +
+    '[role="button"],[role="link"],[role="checkbox"],[role="radio"],[role="tab"],[role="menuitem"],[role="option"],[role="combobox"],' +
+    '[role="switch"],[contenteditable="true"],[contenteditable=""],[tabindex]:not([tabindex="-1"])')];
+  const clean = text => (text || '').replace(/\s+/g, ' ').trim();
+  // Never a text field's value: it may hold what was typed, a credential included.
+  const nameOf = e => clean(e.getAttribute('aria-label') ||
+    (e.getAttribute('aria-labelledby') || '').split(/\s+/).map(id => id && document.getElementById(id)?.innerText).filter(Boolean).join(' ') ||
+    [...(e.labels || [])].map(l => l.innerText).join(' ') ||
+    (e instanceof HTMLInputElement && ['submit', 'button', 'reset'].includes(e.type) ? e.value : '') ||
+    (e instanceof HTMLSelectElement || e instanceof HTMLTextAreaElement ? '' : e.innerText) ||
+    e.getAttribute('placeholder') || e.getAttribute('title') || e.getAttribute('alt') ||
+    e.querySelector?.('img[alt]')?.getAttribute('alt') || '').slice(0, 160);
+  const shown = e => e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden';
+  const fits = e => action === 'select' ? e instanceof HTMLSelectElement
+    : action === 'type' ? e instanceof HTMLInputElement || e instanceof HTMLTextAreaElement || e.isContentEditable || e instanceof HTMLSelectElement
+    : true;
+  // A label stands for its control when typing or selecting.
+  const control = e => (action === 'type' || action === 'select') && e instanceof HTMLLabelElement && e.control ? e.control : e;
+  const locate = () => {
+    if (typeof params.selector === 'string') {
+      const e = document.querySelector(params.selector);
+      return e && control(e);
+    }
+    if (Number.isInteger(params.element)) {
+      const e = candidates()[params.element];
+      return e && control(e);
+    }
+    if (typeof params.name === 'string' && params.name.trim()) {
+      const wanted = clean(params.name).toLowerCase();
+      const all = candidates().map(e => [control(e), nameOf(e).toLowerCase()]).filter(([e]) => fits(e));
+      const ranked = [n => n === wanted, n => n.startsWith(wanted), n => n.includes(wanted)];
+      for (const test of ranked) {
+        const found = all.filter(([e, n]) => test(n));
+        const pick = found.find(([e]) => shown(e)) || found[0];
+        if (pick) return pick[0];
+      }
+    }
+    return null;
+  };
+  const optionLabel = o => clean(o.label || o.text);
+  // A native <select> ignores synthetic keys: set the option and report the change like a user would.
+  const choose = (e, option) => {
+    if (!option || option.disabled) throw new Error('No such option.');
+    if (option.selected && !e.multiple) return {ok: true, value: option.value, label: optionLabel(option)};
+    if (e.multiple) option.selected = true; else e.selectedIndex = option.index;
+    e.dispatchEvent(new Event('input', {bubbles: true, composed: true}));
+    e.dispatchEvent(new Event('change', {bubbles: true}));
+    return {ok: true, value: option.value, label: optionLabel(option)};
+  };
+  if (action === 'locate') return {found: !!locate()};
   if (action === 'snapshot') {
+    const limit = Number.isInteger(params.limit) ? Math.max(0, Math.min(400, params.limit)) : 400;
+    const elements = [];
+    candidates().forEach((e, i) => {
+      if (elements.length >= limit || !shown(e)) return;
+      const r = e.getBoundingClientRect();
+      if (params.visible === true && (r.bottom < 0 || r.right < 0 || r.top > innerHeight || r.left > innerWidth)) return;
+      const item = {i, tag: e.tagName.toLowerCase(), name: nameOf(e),
+        rect: {x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height)}};
+      if (e.getAttribute('role')) item.role = e.getAttribute('role');
+      if (e.id) item.id = e.id.slice(0, 120);
+      if (e.getAttribute('type')) item.type = e.getAttribute('type');
+      if (e.disabled) item.disabled = true;
+      if (e instanceof HTMLInputElement && ['checkbox', 'radio'].includes(e.type)) item.checked = e.checked;
+      if (e instanceof HTMLSelectElement) {
+        item.value = e.value;
+        item.options = [...e.options].slice(0, 40).map(o => ({value: o.value, label: optionLabel(o).slice(0, 80),
+          ...(o.selected ? {selected: true} : {}), ...(o.disabled ? {disabled: true} : {})}));
+        if (e.options.length > 40) item.more_options = e.options.length - 40;
+      }
+      elements.push(item);
+    });
     return {title: document.title, url: location.href,
-      text: (document.body?.innerText || '').slice(0, 100000),
-      elements: [...document.querySelectorAll('a,button,input,textarea,select,[role="button"]')].slice(0, 400).map(e => ({
-        tag: e.tagName, role: e.getAttribute('role'), name: e.getAttribute('aria-label') || e.innerText?.slice(0, 160) || e.getAttribute('placeholder') || '',
-        type: e.getAttribute('type'), rect: (() => { const r = e.getBoundingClientRect(); return {x: r.x, y: r.y, width: r.width, height: r.height}; })(),
-      }))};
+      text: params.text === false ? '' : (document.body?.innerText || '').slice(0, 100000), elements};
   }
+  if (action === 'select') {
+    const e = locate();
+    if (!e) throw new Error('Element not found.');
+    if (!(e instanceof HTMLSelectElement)) throw new Error('Not a select element.');
+    if (e.disabled) throw new Error('This field cannot be edited.');
+    const options = [...e.options];
+    let option;
+    if (Number.isInteger(params.index)) option = options[params.index];
+    else if (typeof params.value === 'string') option = options.find(o => o.value === params.value);
+    else if (typeof params.label === 'string') {
+      const wanted = clean(params.label).toLowerCase();
+      option = options.find(o => optionLabel(o).toLowerCase() === wanted) ||
+        options.find(o => optionLabel(o).toLowerCase().startsWith(wanted)) ||
+        options.find(o => optionLabel(o).toLowerCase().includes(wanted));
+    }
+    e.scrollIntoView({block: 'center'});
+    e.focus();
+    const result = choose(e, option);
+    focusRing();
+    return result;
+  }
+  const targeted = typeof params.selector === 'string' || typeof params.name === 'string' || Number.isInteger(params.element);
   if (action === 'scroll') {
     if (finite(params.deltaX) && finite(params.deltaY) && finite(params.x) && finite(params.y)) {
       const target = hit(params.x, params.y);
@@ -1335,13 +1460,14 @@ function pageAction(action, params, expectedOrigin, documentToken) {
   } else if (action === 'click') {
     const button = Number.isInteger(params.button) && params.button >= 0 && params.button <= 2 ? params.button : 0;
     const mask = button === 0 ? 1 : button === 1 ? 4 : 2;
-    let target = params.selector ? document.querySelector(params.selector)
+    let target = targeted ? locate()
       : finite(params.x) && finite(params.y) ? hit(params.x, params.y) : null;
     if (!target) throw new Error('Element not found.');
+    if (targeted) target.scrollIntoView({block: 'center', inline: 'center'});
     const rect = target.getBoundingClientRect();
-    const start = {x: finite(params.x) ? params.x : rect.left + rect.width / 2,
-      y: finite(params.y) ? params.y : rect.top + rect.height / 2};
-    const path = Array.isArray(params.path) ? params.path.filter(p => finite(p?.x) && finite(p?.y)).slice(0, 128) : [];
+    const start = {x: !targeted && finite(params.x) ? params.x : rect.left + rect.width / 2,
+      y: !targeted && finite(params.y) ? params.y : rect.top + rect.height / 2};
+    const path = !targeted && Array.isArray(params.path) ? params.path.filter(p => finite(p?.x) && finite(p?.y)).slice(0, 128) : [];
     const end = path.at(-1) || start;
     // A drag selects text; a press and release a few pixels apart is still a click
     // (a live view's picture is scaled, so one pixel there is several here).
@@ -1374,7 +1500,8 @@ function pageAction(action, params, expectedOrigin, documentToken) {
       }
     };
     const event = (type, point, buttons, detail = 0) => {
-      const current = hit(point.x, point.y) || target;
+      // A located element gets the events even under an overlay, like Playwright's force click.
+      const current = (targeted ? null : hit(point.x, point.y)) || target;
       const init = {bubbles: true, cancelable: true, composed: true, view: window, detail,
         screenX: point.x + window.screenX, screenY: point.y + window.screenY,
         clientX: point.x, clientY: point.y, button, buttons,
@@ -1462,10 +1589,21 @@ function pageAction(action, params, expectedOrigin, documentToken) {
       }));
     }
   } else if (action === 'type') {
-    const e = params.selector ? document.querySelector(params.selector) : active();
+    const e = targeted ? locate() : active();
+    if (targeted && !e) throw new Error('Element not found.');
     if (!e || typeof params.text !== 'string') throw new Error('Expected a field and text.');
     if (e.disabled || e.readOnly) throw new Error('This field cannot be edited.');
+    if (targeted) e.scrollIntoView({block: 'center'});
     e.focus();
+    if (e instanceof HTMLSelectElement) {
+      // Typing into a focused <select> picks the first option it starts.
+      const wanted = clean(params.text).toLowerCase();
+      const options = [...e.options].filter(o => !o.disabled);
+      choose(e, options.find(o => optionLabel(o).toLowerCase().startsWith(wanted)) ||
+        options.find(o => optionLabel(o).toLowerCase().includes(wanted)));
+      focusRing();
+      return {ok: true, value: e.value};
+    }
     if (!e.dispatchEvent(new InputEvent('beforeinput', {bubbles: true, composed: true, cancelable: true, inputType: 'insertText', data: params.text}))) return {ok: true};
     if (e.isContentEditable) {
       document.execCommand('insertText', false, params.text);
@@ -1489,7 +1627,13 @@ function pageAction(action, params, expectedOrigin, documentToken) {
     const accepted = e.dispatchEvent(new KeyboardEvent('keydown', init));
     try {
       if (!accepted) return {ok: true};
-      if (params.key === 'Tab') {
+      if (e instanceof HTMLSelectElement && !e.multiple && ['ArrowDown', 'ArrowUp', 'Home', 'End', 'PageDown', 'PageUp'].includes(params.key)) {
+        const options = [...e.options].filter(o => !o.disabled);
+        const at = options.findIndex(o => o.index === e.selectedIndex);
+        const next = params.key === 'Home' ? 0 : params.key === 'End' ? options.length - 1
+          : Math.max(0, Math.min(options.length - 1, at + (['ArrowDown', 'PageDown'].includes(params.key) ? 1 : -1)));
+        if (options[next] && next !== at) choose(e, options[next]);
+      } else if (params.key === 'Tab') {
         const fields = [];
         const walk = root => {
           for (const field of root.querySelectorAll('*')) {
@@ -1732,10 +1876,19 @@ async function execute(command) {
   if (!chromium && ['click', 'move', 'pointerMove', 'scroll'].includes(action) && !params.selector) {
     params = await unzoomPoint(tab, params);
   }
-  if (!chromium && nativeReady && ['screenshot', 'snapshot', 'click', 'move', 'type', 'key', 'scroll', 'evaluate'].includes(action)) {
+  // Snapshots, select and name/element/frame targets are DOM work in every browser;
+  // the companion only knows points and top-document selectors.
+  if (action === 'snapshot' || action === 'select' ||
+      ['click', 'type'].includes(action) && (typeof params.name === 'string' || Number.isInteger(params.element) || params.frame !== undefined)) {
+    return domAction(tab, action, params, grant);
+  }
+  if (!chromium && nativeReady && ['screenshot', 'click', 'move', 'type', 'key', 'scroll', 'evaluate'].includes(action)) {
     return nativeRequest({tab, action, params});
   }
-  if (action === 'evaluate') throw new Error('Evaluation requires the Firefox companion; use CDP Runtime.evaluate on Chromium.');
+  if (action === 'evaluate') {
+    throw new ShimError(chromium ? 'evaluate is for Firefox with its native companion; on Chromium use cdp Runtime.evaluate.'
+      : 'evaluate needs the Firefox native companion, which is not running for this browser (not installed, or Firefox was not started for it). Clicks, typing and select work without it.');
+  }
   // Vault logins (picked in a live view, sent by the daemon): the frames first, so it
   // can keep to the entry's sites; then the fill, in those frames if still there.
   // Chromium: through the debugger (no host permission needed), in an isolated world per frame.
@@ -1812,9 +1965,7 @@ async function execute(command) {
     const currentTab = await api.tabs.get(tab);
     return {data: data.split(',')[1], format: 'jpeg', width: currentTab.width, height: currentTab.height};
   }
-  if (action === 'snapshot') {
-    if (chromium) return cdp(tab, 'Accessibility.getFullAXTree');
-  } else if (action === 'navigate') {
+  if (action === 'navigate') {
     if (!safeURL(params.url)) throw new ShimError('Local services and daemon pages cannot be opened remotely.');
     await api.tabs.update(tab, {url: params.url});
     return {ok: true};
@@ -1839,7 +1990,7 @@ async function execute(command) {
     if (!chromium) throw new Error('CDP is available only on Chromium.');
     return cdp(tab, params.method, params.params || {});
   }
-  if (chromium && !params.selector) {
+  if (chromium && !hasTarget(params)) {
     if (action === 'click') {
       if (![params.x, params.y].every(Number.isFinite)) throw new Error('Expected coordinates.');
       await cdp(tab, 'Input.dispatchMouseEvent', {type: 'mousePressed', x: params.x, y: params.y, button: 'left', clickCount: 1});
@@ -1857,7 +2008,7 @@ async function execute(command) {
       return cdp(tab, 'Input.dispatchKeyEvent', {type: 'keyUp', ...key});
     }
   }
-  if (!chromium) return domAction(tab, action, params, grant);
+  if (!chromium || hasTarget(params)) return domAction(tab, action, params, grant);
   return (await api.scripting.executeScript({target: {tabId: tab}, func: pageAction, args: [action, params, grant.origin]}))[0]?.result;
 }
 
@@ -2056,6 +2207,24 @@ function relayMediaAudio(message, sender) {
 }
 
 class ShimError extends Error {}
+// Messages of our own (the extension's, the page actions' and the companion's)
+// that hold no page content, so a controller may see why an action failed.
+const knownErrors = new Set([
+  'Element not found.', 'Expected a field and text.', 'This field cannot be edited.', 'Not a text field.',
+  'Not a select element.', 'No such option.', 'Expected coordinates.', 'Expected text.', 'Unsupported key.',
+  'Expected scroll offsets.', 'Expected pointer coordinates.', 'Unsupported page action.', 'Page changed site.', 'Document changed.',
+  'Tab grant does not permit this action.', 'Tab is paused or sharing ended.', 'Sharing ended.', 'Public sharing ended.',
+  'Firefox companion is not ready.', 'Firefox companion is busy.', 'Firefox companion disconnected.', 'Native action timed out.',
+  'No active tab grant', 'Control not granted', 'Action not supported', 'Document changed or grant ended', 'Script failed',
+  'Firefox rejected the operation', 'Expected a content script body', 'Expected an argument array', 'Invalid key',
+  'CDP is available only on Chromium.', 'Expected a tab index.', 'Expected pinned state.',
+]);
+function commandError(error) {
+  if (error instanceof CensorError || error instanceof ShimError) return error.message;
+  const message = String(error?.message || '');
+  if (knownErrors.has(message)) return message;
+  return 'Action failed, permission was denied, or tab grant ended.';
+}
 // What a screenshot with params.censor needs: black boxes over what matches, in
 // every frame, then the capture, then the boxes gone. Anything that goes wrong
 // before the capture is an error, never an uncensored image. Neither the
@@ -2386,7 +2555,7 @@ async function handleCommand(command, connection, currentGeneration) {
     }
   } catch (error) {
     // Browser/CDP errors can embed page content, input text or script source.
-    if (socket === connection && connection.readyState === WebSocket.OPEN) answer(JSON.stringify({type: 'result', id: command.id, error: error instanceof CensorError ? error.message : 'Action failed, permission was denied, or tab grant ended.'}));
+    if (socket === connection && connection.readyState === WebSocket.OPEN) answer(JSON.stringify({type: 'result', id: command.id, error: commandError(error)}));
   } finally {
     busy--;
     if (command.tab) { runs.delete(run); touchAgentTab(command.tab); void syncTabBadges(); }

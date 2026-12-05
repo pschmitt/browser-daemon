@@ -295,12 +295,32 @@ These tools work alongside the existing managed-browser Playwright tools;
 `browser_use` keeps its existing meaning. Restart the MCP process to discover
 the new tools.
 
-Actions: `screenshot`, `snapshot`, `click`, `type`, `key`, `scroll`, `navigate`,
-`reload`, `back`, `forward`, `focus`, `close`. With a control grant, Chromium also
-supports `cdp {method, params}` for explicitly allowed Runtime, DOM, Input,
-Accessibility and page-inspection methods. Firefox's companion adds
+Actions: `screenshot`, `snapshot`, `click`, `type`, `select`, `key`, `scroll`,
+`navigate`, `reload`, `back`, `forward`, `focus`, `close`. With a control grant,
+Chromium also supports `cdp {method, params}` for explicitly allowed Runtime, DOM,
+Input, Accessibility and page-inspection methods. Firefox's companion adds
 `evaluate {script, args?}`; `script` is a JavaScript function body, e.g.
-`return document.title;`.
+`return document.title;`. Without the companion, `evaluate` fails with a message
+that says so. The MCP tool refuses unknown arguments and params instead of
+ignoring them.
+
+`click`, `type` and `select` take a point (`x`, `y`, CSS pixels of the top-level
+viewport) or a target: `selector` (CSS), `name` (accessible name, label, text or
+placeholder; exact matches first) or `element` (the `i` of a snapshot element),
+optionally with `frame`, a frame ID from the snapshot. Without `frame`, a
+selector or name is looked up in the top document, then in its frames. `select`
+picks an option of a native `<select>` by `value`, `label` or `index` and fires
+`input` and `change`; `key` with arrow keys and `type` on a focused `<select>`
+change its option the same way.
+
+`snapshot` lists each frame once, with the elements (tag, role, name, id, type,
+`<select>` options, a rect relative to the frame's viewport) and the page text,
+up to 150 elements and 8000 characters by default. `params.visible: true` keeps
+the elements in the viewport, `frame` one frame, `limit` sets the number of
+elements (at most 400) and `text: false` leaves out the text. The MCP screenshot
+reply adds the scale between image pixels and CSS pixels.
+`browser_shared_nodes` takes `name` and `url` filters and leaves favicons out
+unless `favicons: true`.
 
 ### Censored screenshots
 
