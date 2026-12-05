@@ -22,6 +22,7 @@
   the same snapshot instead of the accessibility tree.
 * `browser_shared_nodes` leaves favicons out unless `favicons: true`.
 * The shared screenshot reply states the scale between image and CSS pixels.
+* Updated the Rust dependencies (ratatui-image 12, psl) and the flake inputs.
 
 ### Fixed
 
