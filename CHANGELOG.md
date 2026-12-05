@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.23.13] - 2026-12-05
+
 ### Added
 
 * `browser_shared_command` has a `select` action that picks an option of a
