@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+### Added
+
+* Live view: holding a finger still presses the left button and keeps it down
+  until the finger lifts, so press-and-hold buttons work from a phone; moving
+  meanwhile drags as before.
+* Live view: **Multi-touch to page** (Screen settings, Chromium) sends two or
+  more fingers to the page as real touch points (maps, pinch-zoom inside the
+  page) instead of zooming the view.
+
+### Changed
+
+* Live view: right-click on touch is now a two-finger tap; a held finger no
+  longer right-clicks when it lifts.
+
 ## [0.23.13] - 2026-12-05
 
 ### Added

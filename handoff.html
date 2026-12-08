@@ -876,6 +876,7 @@
   <button class="sm-item" id="smCapture" hidden><svg viewBox="0 0 24 24"><path d="M4 9V5a1 1 0 0 1 1-1h4M15 4h4a1 1 0 0 1 1 1v4M20 15v4a1 1 0 0 1-1 1h-4M9 20H5a1 1 0 0 1-1-1v-4"/><rect x="9" y="9" width="6" height="6" rx="1"/></svg><span id="smCaptureText">Capture keyboard (fullscreen)</span></button>
   <div class="sm-label">View</div>
   <button class="sm-item" id="touchesBtn" role="menuitemcheckbox" aria-checked="false" title="Mark where you tap and click, as on a phone's screen recording"></button>
+  <button class="sm-item" id="multiTouchBtn" role="menuitemcheckbox" aria-checked="false" title="Two or more fingers go to the page (maps, pinch-zoom in the page) instead of zooming this view. Chromium only" hidden></button>
   <div class="sm-label" id="smAudioLabel" hidden>Audio</div>
   <button class="sm-item" id="audioBtn" role="menuitemcheckbox" aria-checked="false" hidden></button>
 </dialog>
@@ -1841,6 +1842,10 @@ class CdpDriver {
   // type: touchStart, touchMove, touchEnd or touchCancel (the last two take no point).
   touch(type, x, y) {
     this.inputSeen(); this.cdp.send("Input.dispatchTouchEvent", { type, touchPoints: x === undefined ? [] : [{ x, y }] }); }
+  // Several fingers at once ({x, y, id} each): Chromium presses, moves and lifts each point
+  // that differs from the last event of the sequence; touchEnd lifts the rest.
+  touchPoints(type, points) {
+    this.inputSeen(); this.cdp.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchEnd" || type === "touchCancel" ? [] : points }); }
   insertText(text) {
     this.inputSeen(); this.cdp.send("Input.insertText", { text }); }
   // Desktop mouse: real presses and drags, so text can be selected.
@@ -2567,6 +2572,7 @@ async function doConnect({ quiet = false } = {}) {
       ? new BidiDriver(`${scheme}${host}/firefox?session_id=${encodeURIComponent(target.sessionId)}&observer=true`, pageId, handlers)
       : new CdpDriver(`${scheme}${host}/devtools/page/${encodeURIComponent(pageId)}?observer=true`, handlers);
     document.body.dataset.engine = target.engine || "chromium";
+    renderMultiTouch();
     connectStep(`attaching to ${target.engine === "firefox" ? "Firefox" : "Chromium"}`);
     await drv.ready;
     connectStep("setting up the page");
@@ -2874,8 +2880,31 @@ function flushWheel() {
 let touch = null;
 // A mouse drives the remote mouse directly (drag selects text, double-click selects a word);
 // touch keeps tap = click and drag = a real finger drag (scrolls, or moves sliders; Firefox: scroll);
-// hold, then drag = mouse drag; hold = right-click.
+// hold = the left button held down until the finger lifts (press-and-hold buttons), and moving
+// meanwhile drags it; a two-finger tap = right-click.
 let mouse = null, lastDown = { t: 0, x: 0, y: 0, n: 0 };
+// The left button a held finger keeps pressed: x is the display's real input (an open popup).
+function holdPress(t, p) {
+  if (!p || !drv) return;
+  t.press = { x: !!(xPop.open && videoShown()), p };
+  if (t.press.x) xSend({ type: "down", ...xAt(p), button: 0 });
+  else drv.mouseDown(Math.round(p.x), Math.round(p.y), 1, 0);
+}
+function holdRelease(t, p) {
+  if (!t?.press) return;
+  const { x } = t.press, q = p || t.press.p;
+  t.press = null;
+  if (!drv || !q) return;
+  if (x) xSend({ type: "up", ...xAt(q), button: 0 });
+  else drv.mouseUp(Math.round(q.x), Math.round(q.y), 1, 0);
+}
+function rightClick(p) {
+  if (!p || !drv) return;
+  // Firefox opens its context menu only for real input, not for WebDriver's: it goes to the display there.
+  if ((xPop.open || drv instanceof BidiDriver) && videoShown()) { xSend({ type: "down", ...xAt(p), button: 2 }); xSend({ type: "up", ...xAt(p), button: 2 }); }
+  else { drv.mouseDown(Math.round(p.x), Math.round(p.y), 1, 2); drv.mouseUp(Math.round(p.x), Math.round(p.y), 1, 2); }
+  checkPopups(250);
+}
 E.view.addEventListener("pointerdown", (e) => {
   if (!e.isPrimary) return;
   if (e.pointerType === "mouse") {
@@ -2902,14 +2931,15 @@ E.view.addEventListener("pointerdown", (e) => {
     return;
   }
   E.view.setPointerCapture(e.pointerId);
-  const t = touch = { x: e.clientX, y: e.clientY, lastY: e.clientY, moved: false, t: performance.now(), editable: false, held: false, drag: null };
-  // Hold still for a moment: then moving drags (a mouse with its button down, for
-  // sliders and the like) and lifting the finger right-clicks.
+  const t = touch = { x: e.clientX, y: e.clientY, lastY: e.clientY, moved: false, t: performance.now(), editable: false, held: false, drag: null, press: null };
+  // Hold still for a moment: the left button goes down there and stays down until the
+  // finger lifts (press-and-hold buttons), and moving meanwhile drags (sliders and the like).
   t.holdTimer = setTimeout(() => {
     if (touch !== t || t.moved) return;
     t.held = true;
     navigator.vibrate?.(15);
     tapFeedback(t.x, t.y);
+    holdPress(t, toPage({ clientX: t.x, clientY: t.y }));
   }, 450);
   // Is there a text field under the finger? Asked now, so the answer is in by the time the finger lifts.
   const p = toPage(e);
@@ -2954,17 +2984,13 @@ E.view.addEventListener("pointermove", (e) => {
   if (!touch || !e.isPrimary) return;
   if (touch.held) {
     const p = toPage(e);
-    if (!p || !drv) return;
-    if (!touch.drag) {
-      if (Math.hypot(e.clientX - touch.x, e.clientY - touch.y) <= 9) return;
-      const start = toPage({ clientX: touch.x, clientY: touch.y });
-      if (!start) return;
-      drv.mouseDown(Math.round(start.x), Math.round(start.y), 1, 0);
-    }
+    if (!p || !drv || !touch.press) return;
+    if (!touch.drag && Math.hypot(e.clientX - touch.x, e.clientY - touch.y) <= 9) return;
     touch.drag = p;
+    if (touch.press.x) { xMove(p); return; }
     if (!moveRaf) moveRaf = requestAnimationFrame(() => {
       moveRaf = 0;
-      if (touch?.drag && drv) drv.mouseMove(Math.round(touch.drag.x), Math.round(touch.drag.y), true, 0);
+      if (touch?.drag && touch.press && drv) drv.mouseMove(Math.round(touch.drag.x), Math.round(touch.drag.y), true, 0);
     });
     return;
   }
@@ -3011,13 +3037,9 @@ E.view.addEventListener("pointerup", (e) => {
   if (!touch || !e.isPrimary) return;
   clearTimeout(touch.holdTimer);
   if (touch.held) {
-    const { drag, x, y } = touch;
+    const t = touch;
     touch = null;
-    const p = drag ? toPage(e) || drag : toPage({ clientX: x, clientY: y });
-    if (!p || !drv) return;
-    if (drag) drv.mouseUp(Math.round(p.x), Math.round(p.y), 1, 0);
-    else if ((xPop.open || drv instanceof BidiDriver) && videoShown()) { xSend({ type: "down", ...xAt(p), button: 2 }); xSend({ type: "up", ...xAt(p), button: 2 }); }
-    else { drv.mouseDown(Math.round(p.x), Math.round(p.y), 1, 2); drv.mouseUp(Math.round(p.x), Math.round(p.y), 1, 2); }
+    holdRelease(t, t.drag ? toPage(e) || t.drag : null);
     checkPopups(250);
     return;
   }
@@ -3049,8 +3071,8 @@ E.view.addEventListener("pointerup", (e) => {
   setTimeout(probeFocus, 160);
 });
 E.view.addEventListener("pointercancel", () => {
-  // A drag in progress lets go where it is, rather than leaving the button down.
-  if (touch?.drag && drv) drv.mouseUp(Math.round(touch.drag.x), Math.round(touch.drag.y), 1, 0);
+  // A held button lets go where it is, rather than staying down.
+  holdRelease(touch, touch?.drag);
   if (touch?.raw && drv) drv.touch("touchCancel");
   if (mouse && drv && lastMove) drv.mouseUp(Math.round(lastMove.x), Math.round(lastMove.y), mouse.clicks, mouse.button);
   clearTimeout(touch?.holdTimer);
@@ -3144,22 +3166,56 @@ for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) E.view.
   e.stopImmediatePropagation();
 }, true);
 
+// Multi-touch: with it on (Chromium), two or more fingers go to the page as real touch
+// points (maps, pinch-zoom inside the page, multi-finger gestures) instead of zooming this view.
+let multiTouchChoice = false;
+try { multiTouchChoice = localStorage.getItem("handoff.multitouch") === "1"; } catch { /* storage unavailable */ }
+const multiTouchOn = () => multiTouchChoice && typeof drv?.touchPoints === "function";
+// The fingers on the page, while a multi-touch sequence runs (pointerId -> page point).
+let multi = null;
+function multiSend(type) {
+  if (!multi || !drv) return;
+  const pts = [...multi.values()].map((p, i) => ({ x: p.x, y: p.y, id: p.id ?? i }));
+  drv.touchPoints(pts.length ? type : "touchEnd", pts);
+}
+// The first finger's tap, scroll or hold is called off once a second one lands.
+function dropFirstFinger() {
+  if (touch?.raw && drv) drv.touch("touchCancel");
+  holdRelease(touch, touch?.drag);
+  clearTimeout(touch?.holdTimer);
+  touch = null; pendingWheel = null;
+}
 E.view.addEventListener("pointerdown", (e) => {
   if (e.pointerType !== "touch") return;
   fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-  if (fingers.size !== 2) return;
+  if (fingers.size < 2) return;
   E.view.setPointerCapture(e.pointerId);
-  // The first finger's tap, scroll or hold is called off: these two zoom.
-  if (touch?.raw && drv) drv.touch("touchCancel");
-  if (touch?.drag && drv) drv.mouseUp(Math.round(touch.drag.x), Math.round(touch.drag.y), 1, 0);
-  clearTimeout(touch?.holdTimer);
-  touch = null; pendingWheel = null;
+  if (multi || (fingers.size === 2 && multiTouchOn())) {
+    if (!multi) { dropFirstFinger(); multi = new Map(); }
+    for (const [id, f] of fingers) {
+      const p = toPage({ clientX: f.x, clientY: f.y });
+      if (p) multi.set(id, { x: p.x, y: p.y, id });
+    }
+    multiSend("touchStart");
+    return;
+  }
+  if (fingers.size !== 2) return;
+  dropFirstFinger();
   const [a, b] = [...fingers.values()];
-  pinch = { d: Math.hypot(a.x - b.x, a.y - b.y) || 1, mid: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }, from: { ...zoom } };
+  // These two zoom this view; lifted again quickly without moving, they right-click.
+  pinch = { d: Math.hypot(a.x - b.x, a.y - b.y) || 1, mid: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }, from: { ...zoom },
+    t0: performance.now(), start: [{ ...a }, { ...b }] };
 });
 E.view.addEventListener("pointermove", (e) => {
   if (!fingers.has(e.pointerId)) return;
   fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (multi) {
+    const p = toPage(e);
+    if (!p || !multi.has(e.pointerId)) return;
+    multi.set(e.pointerId, { x: p.x, y: p.y, id: e.pointerId });
+    if (!multi.raf) multi.raf = requestAnimationFrame(() => { if (multi) { multi.raf = 0; multiSend("touchMove"); } });
+    return;
+  }
   if (!pinch || fingers.size !== 2) return;
   const [a, b] = [...fingers.values()];
   const d = Math.hypot(a.x - b.x, a.y - b.y);
@@ -3167,6 +3223,20 @@ E.view.addEventListener("pointermove", (e) => {
 });
 for (const type of ["pointerup", "pointercancel"]) {
   E.view.addEventListener(type, (e) => {
+    if (multi && multi.has(e.pointerId)) {
+      multi.delete(e.pointerId);
+      if (type === "pointercancel") { drv?.touch("touchCancel"); multi = null; }
+      else { multiSend("touchMove"); if (!multi.size) multi = null; }
+    }
+    if (pinch && type === "pointerup" && fingers.size === 2 && performance.now() - pinch.t0 < 400) {
+      const now = [...fingers.values()];
+      if (now.every((f, i) => Math.hypot(f.x - pinch.start[i].x, f.y - pinch.start[i].y) < 12)) {
+        if (zoom.z !== pinch.from.z) { zoom.z = pinch.from.z; zoom.x = pinch.from.x; zoom.y = pinch.from.y; applyZoom(); }
+        const [a, b] = pinch.start;
+        tapFeedback((a.x + b.x) / 2, (a.y + b.y) / 2);
+        rightClick(toPage({ clientX: (a.x + b.x) / 2, clientY: (a.y + b.y) / 2 }));
+      }
+    }
     fingers.delete(e.pointerId);
     if (fingers.size < 2) pinch = null;
   });
@@ -3290,6 +3360,18 @@ $("touchesBtn").addEventListener("click", () => {
   renderTouches();
 });
 renderTouches();
+function renderMultiTouch() {
+  const b = $("multiTouchBtn");
+  b.hidden = typeof drv?.touchPoints !== "function";
+  b.innerHTML = `<svg viewBox="0 0 24 24"><path d="${multiTouchChoice ? "M4 12l5 5L20 6" : "M4 4h16v16H4z"}"/></svg>Multi-touch to page`;
+  b.setAttribute("aria-checked", String(multiTouchChoice));
+}
+$("multiTouchBtn").addEventListener("click", () => {
+  multiTouchChoice = !multiTouchChoice;
+  try { localStorage.setItem("handoff.multitouch", multiTouchChoice ? "1" : "0"); } catch { /* storage unavailable */ }
+  renderMultiTouch();
+});
+renderMultiTouch();
 let touchShown = null;
 function placeTouchDot(e) {
   const r = E.stage.getBoundingClientRect(), d = $("touchDot");
@@ -6880,7 +6962,7 @@ const PHONE_HOMES = [
   ["back", "toolbar", "tbTabs"], ["fwd", "toolbar", "tbTabs"], ["kbbtn", "toolbar", "tbTabs"], ["sessBtn", "toolbar"],
   ["smShare", "smTiles"], ["smNotes", "smTiles"], ["smReload", "smTiles"],
   ["smLayout", "smSecScreen"], ["forceBtn", "smSecScreen"], ["smStreamRow", "smSecScreen"], ["smQualityRow", "smSecScreen"],
-  ["touchesBtn", "smSecScreen"], ["audioBtn", "smSecScreen"],
+  ["touchesBtn", "smSecScreen"], ["multiTouchBtn", "smSecScreen"], ["audioBtn", "smSecScreen"],
   ["smCapture", "smSecInput"],
   ["followBtn", "smSecBrowser"], ["smSearchRow", "smSecBrowser"], ["smProxyRow", "smSecBrowser"],
   ["pmNote", "smSecProfile"], ["pmContext", "smSecProfile"], ["pmProfile", "smSecProfile"], ["pmEdit", "smSecProfile"], ["pmThrowaway", "smSecProfile"],
