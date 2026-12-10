@@ -70,6 +70,7 @@ pub(crate) async fn api_session_passkey(
         origin,
         challenge: req.challenge,
         allow: req.allow,
+        ..passkeys::Signing::default()
     };
     let request = state
         .passkeys
@@ -119,6 +120,7 @@ pub(crate) async fn api_extension_passkey(
         origin: (kind == "assert").then(|| page_url.origin().ascii_serialization()),
         challenge: req.challenge,
         allow: req.allow,
+        ..passkeys::Signing::default()
     };
     let request = state
         .passkeys
@@ -562,6 +564,29 @@ pub(crate) struct AgentPasskeyRequest {
     /// How long to stay armed (default 5 minutes, at most 30).
     #[serde(default)]
     pub(crate) seconds: Option<u64>,
+    /// Registration (`create()`) instead of sign-in: arm for one site and vault
+    /// entry, or ask how it went (`status`), or disarm (`seconds` 0).
+    #[serde(default)]
+    pub(crate) create: Option<AgentCreateRequest>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct AgentCreateRequest {
+    /// The vault login (id or name) that receives the passkey.
+    #[serde(default)]
+    pub(crate) entry: String,
+    /// The site (relying party, with its subdomains) to register on.
+    #[serde(default)]
+    pub(crate) site: String,
+    /// May replace the entry's existing passkey for the site.
+    #[serde(default)]
+    pub(crate) replace: bool,
+    /// Keep answering registrations until the time is up (default: one).
+    #[serde(default)]
+    pub(crate) repeat: bool,
+    /// Only report the state (armed or not, how the last one went).
+    #[serde(default)]
+    pub(crate) status: bool,
 }
 
 /// Arms a Chromium session for an AI agent's passkey sign-ins (see
@@ -587,6 +612,72 @@ pub(crate) async fn api_session_agent_passkey(
             StatusCode::BAD_REQUEST,
             "Agent passkeys need a Chromium session",
         ));
+    }
+    let browser_ws = format!(
+        "ws://127.0.0.1:{}/{}",
+        session.port,
+        session.ws_path.trim_start_matches('/')
+    );
+    if let Some(create) = &req.create {
+        if create.status {
+            return Ok(Json(state.agent_passkeys.create_state(id)));
+        }
+        let seconds = req
+            .seconds
+            .unwrap_or(300)
+            .min(crate::agent_passkeys::MAX_ARMED.as_secs());
+        if seconds == 0 {
+            state.agent_passkeys.disarm_create(id);
+            return Ok(Json(state.agent_passkeys.create_state(id)));
+        }
+        let site = create
+            .site
+            .trim()
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        let entry = create.entry.trim().to_string();
+        if site.is_empty()
+            || site == "*"
+            || !site
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "Name the one site to register on (no wildcard)",
+            ));
+        }
+        if entry.is_empty()
+            || entry.len() > 256
+            || entry.starts_with('-')
+            || entry.chars().any(char::is_control)
+        {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "Name the vault entry that receives the passkey",
+            ));
+        }
+        if !state.passkeys.agent_running() {
+            return Err(api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "No secret agent is running for this node",
+            ));
+        }
+        session.activity.touch();
+        info!(session_id = %id, site = %site, seconds, "Agent passkey registration armed");
+        state.agent_passkeys.arm_create(
+            state.passkeys.clone(),
+            id,
+            browser_ws,
+            crate::agent_passkeys::CreateArm::new(
+                entry,
+                site,
+                std::time::Instant::now() + std::time::Duration::from_secs(seconds),
+                create.replace,
+                !create.repeat,
+            ),
+        );
+        return Ok(Json(state.agent_passkeys.create_state(id)));
     }
     let sites: Vec<String> = req
         .sites
@@ -616,11 +707,6 @@ pub(crate) async fn api_session_agent_passkey(
         .unwrap_or(300)
         .min(crate::agent_passkeys::MAX_ARMED.as_secs());
     session.activity.touch();
-    let browser_ws = format!(
-        "ws://127.0.0.1:{}/{}",
-        session.port,
-        session.ws_path.trim_start_matches('/')
-    );
     info!(session_id = %id, sites = ?sites, seconds, "Agent passkeys requested");
     state.agent_passkeys.arm(
         state.passkeys.clone(),

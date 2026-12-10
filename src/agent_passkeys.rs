@@ -10,6 +10,12 @@
 //!
 //! The origin and site come from the browser's own target list, never from page
 //! script; rbw refuses an origin outside the passkey's relying party as well.
+//! Registration (`navigator.credentials.create()`) is a separate arming that names
+//! one vault entry and one site (`browser_passkey_create`): the secret agent then
+//! creates the passkey in that entry (`rbw passkey create`) and answers the page.
+//! It is one-shot by default and lapses with its time; the agent is told only
+//! non-secret metadata (entry, site, a hash of the credential id).
+//!
 //! Autofill (conditional) requests are left to the browser. A request the vault
 //! cannot answer falls back to the browser's own `get()`.
 
@@ -45,7 +51,7 @@ const HOOK: &str = r#"(() => {
   const c = navigator.credentials;
   if (!c || c.__bdAgentHooked) return;
   Object.defineProperty(c, "__bdAgentHooked", { value: true });
-  const get = c.get.bind(c), waiting = new Map();
+  const get = c.get.bind(c), create = c.create.bind(c), waiting = new Map();
   const b64url = (b) => btoa(String.fromCharCode(...new Uint8Array(b.buffer ? b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) : b))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
   // The vault is a platform authenticator with user verification: say so, or sites
   // such as GitHub warn of "partial passkey support" in a browser without one.
@@ -62,6 +68,36 @@ const HOOK: &str = r#"(() => {
       setTimeout(() => globalThis.__bdAgentPasskeyAnswer(id, null), PAGE_WAIT_MS);
       try { globalThis.__bdAgentPasskey(JSON.stringify(req)); } catch { globalThis.__bdAgentPasskeyAnswer(id, null); }
     }).then((answer) => answer ? shim.credential(answer, "get") : get(opts));
+  };
+  // A registration is answered only while the node is armed for it (an entry and
+  // a site named by the agent); otherwise the browser's own create().
+  c.create = function (opts) {
+    const pk = opts && opts.publicKey;
+    if (!pk || typeof globalThis.__bdAgentPasskey !== "function") return create(opts);
+    const id = Math.random().toString(36).slice(2);
+    let req;
+    try {
+      const sel = pk.authenticatorSelection || {};
+      req = { id, kind: "create", rpId: (pk.rp && pk.rp.id) || location.hostname, options: {
+        rp: { id: pk.rp && pk.rp.id, name: pk.rp && pk.rp.name },
+        user: { id: b64url(pk.user.id), name: pk.user.name, displayName: pk.user.displayName },
+        challenge: b64url(pk.challenge),
+        pubKeyCredParams: (pk.pubKeyCredParams || []).map((x) => ({ type: x.type, alg: x.alg })),
+        excludeCredentials: (pk.excludeCredentials || []).map((x) => ({ type: x.type, id: b64url(x.id) })),
+        authenticatorSelection: { authenticatorAttachment: sel.authenticatorAttachment, residentKey: sel.residentKey, requireResidentKey: sel.requireResidentKey, userVerification: sel.userVerification },
+        extensions: { enforceCredentialProtectionPolicy: !!(pk.extensions && pk.extensions.enforceCredentialProtectionPolicy) },
+        attestation: pk.attestation,
+      } };
+    } catch { return create(opts); }
+    return new Promise((go) => {
+      waiting.set(id, go);
+      setTimeout(() => globalThis.__bdAgentPasskeyAnswer(id, null), PAGE_WAIT_MS);
+      try { globalThis.__bdAgentPasskey(JSON.stringify(req)); } catch { globalThis.__bdAgentPasskeyAnswer(id, null); }
+    }).then((answer) => {
+      if (!answer) return create(opts);
+      if (answer.error) throw new DOMException(answer.error, "NotAllowedError");
+      return shim.credential(answer, "create");
+    });
   };
 })()"#;
 
@@ -84,8 +120,61 @@ pub fn site_allowed(sites: &[String], rp_id: &str) -> bool {
 struct Armed {
     sites: Vec<String>,
     until: Instant,
+    /// The registration the session is armed for, if any.
+    create: Option<CreateArm>,
+    /// How the last registration went.
+    last_create: Option<CreateOutcome>,
     /// Bumped on every arm, so an ended watcher does not drop a newer one.
     generation: u64,
+}
+
+/// One registration an agent armed a session for: a vault entry and a site.
+#[derive(Clone, Debug)]
+pub struct CreateArm {
+    /// The vault login (id or name) that receives the passkey.
+    pub entry: String,
+    /// The site (relying party, with its subdomains) it is for.
+    pub site: String,
+    pub until: Instant,
+    /// May replace the entry's existing passkey for the site.
+    pub replace: bool,
+    /// Lapses after one successful registration.
+    pub once: bool,
+    /// A registration is running.
+    busy: bool,
+}
+
+impl CreateArm {
+    pub fn new(entry: String, site: String, until: Instant, replace: bool, once: bool) -> Self {
+        Self {
+            entry,
+            site,
+            until,
+            replace,
+            once,
+            busy: false,
+        }
+    }
+}
+
+/// What a registration came to: no secrets, only what the agent may know.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CreateOutcome {
+    pub ok: bool,
+    pub entry: String,
+    pub rp_id: String,
+    /// The first bytes of the SHA-256 of the credential id (hex), to tell passkeys apart.
+    pub credential_id_hash: Option<String>,
+    pub error: Option<String>,
+}
+
+/// A short hash of a credential id (base64url), for reports.
+pub fn credential_id_hash(id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(id.as_bytes())[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// The armed sessions of this node and their watchers.
@@ -149,6 +238,8 @@ impl Watchers {
             Armed {
                 sites,
                 until,
+                create: None,
+                last_create: None,
                 generation,
             },
         );
@@ -167,6 +258,94 @@ impl Watchers {
         });
     }
 
+    /// Arms `session` for one registration (see `CreateArm`), starting the hook
+    /// when the session has none. Replaces an earlier one.
+    pub fn arm_create(
+        self: &Arc<Self>,
+        broker: Arc<Broker>,
+        session: Uuid,
+        browser_ws: String,
+        arm: CreateArm,
+    ) {
+        if !self.hooked(session) {
+            self.start(broker, session, browser_ws, Vec::new(), Instant::now());
+        }
+        if let Some(a) = self.armed.lock().unwrap().get_mut(&session) {
+            a.create = Some(arm);
+            a.last_create = None;
+        }
+    }
+
+    /// Disarms the registration of `session`.
+    pub fn disarm_create(&self, session: Uuid) {
+        if let Some(a) = self.armed.lock().unwrap().get_mut(&session) {
+            a.create = None;
+        }
+    }
+
+    /// What the registration of `session` is up to: armed (entry, site, seconds
+    /// left) and how the last one went.
+    pub fn create_state(&self, session: Uuid) -> Value {
+        let armed = self.armed.lock().unwrap();
+        let Some(a) = armed.get(&session) else {
+            return json!({ "armed": false });
+        };
+        let live = a.create.as_ref().filter(|c| c.until > Instant::now());
+        let mut state = json!({ "armed": live.is_some() });
+        if let Some(c) = live {
+            state["entry"] = json!(c.entry);
+            state["site"] = json!(c.site);
+            state["seconds_left"] =
+                json!(c.until.saturating_duration_since(Instant::now()).as_secs());
+            state["busy"] = json!(c.busy);
+        }
+        if let Some(l) = &a.last_create {
+            state["last"] = json!({
+                "ok": l.ok,
+                "entry": l.entry,
+                "rp_id": l.rp_id,
+                "credential_id_hash": l.credential_id_hash,
+                "error": l.error,
+            });
+        }
+        state
+    }
+
+    /// Claims the registration for a request of `rp_id`: the arm, when the
+    /// session is armed for that site and none runs; `Ok(None)` when it is not
+    /// armed for it (the browser's own prompt then).
+    fn take_create(&self, session: Uuid, rp_id: &str) -> Result<Option<CreateArm>, String> {
+        let mut armed = self.armed.lock().unwrap();
+        let Some(c) = armed
+            .get_mut(&session)
+            .and_then(|a| a.create.as_mut())
+            .filter(|c| {
+                c.until > Instant::now() && site_allowed(std::slice::from_ref(&c.site), rp_id)
+            })
+        else {
+            return Ok(None);
+        };
+        if c.busy {
+            return Err("A passkey is being created already".into());
+        }
+        c.busy = true;
+        Ok(Some(c.clone()))
+    }
+
+    /// Ends a claimed registration; a successful one-shot arm lapses.
+    fn finish_create(&self, session: Uuid, outcome: CreateOutcome) {
+        let mut armed = self.armed.lock().unwrap();
+        let Some(a) = armed.get_mut(&session) else {
+            return;
+        };
+        if outcome.ok && a.create.as_ref().is_some_and(|c| c.once) {
+            a.create = None;
+        } else if let Some(c) = a.create.as_mut() {
+            c.busy = false;
+        }
+        a.last_create = Some(outcome);
+    }
+
     /// Whether `session` has the hook.
     fn hooked(&self, session: Uuid) -> bool {
         self.armed.lock().unwrap().contains_key(&session)
@@ -183,7 +362,7 @@ impl Watchers {
     }
 
     async fn watch(
-        &self,
+        self: &Arc<Self>,
         broker: &Arc<Broker>,
         session: Uuid,
         browser_ws: &str,
@@ -290,10 +469,16 @@ impl Watchers {
                         .unwrap_or_default();
                     let payload = params["payload"].as_str().unwrap_or_default().to_string();
                     let (cdp, broker) = (cdp.clone(), broker.clone());
+                    let watchers = self.clone();
                     tokio::spawn(async move {
-                        let (id, answer) = match sign(&broker, &target, &url, &payload, &sites)
-                            .await
-                        {
+                        let creating = serde_json::from_str::<Value>(&payload)
+                            .is_ok_and(|p| p["kind"] == "create");
+                        let signed = if creating {
+                            create(&watchers, &broker, session, &target, &url, &payload).await
+                        } else {
+                            sign(&broker, &target, &url, &payload, &sites).await
+                        };
+                        let (id, answer) = match signed {
                             Ok((id, answer)) => (id, answer),
                             Err((id, e)) => {
                                 if sites.is_empty() {
@@ -392,23 +577,138 @@ async fn sign(
                 origin: Some(page.origin().ascii_serialization()),
                 challenge: Some(challenge.to_string()),
                 allow,
+                ..Signing::default()
             },
         )
         .map_err(|e| fail(&e))?;
     info!(rp_id = %rp_id, "Agent passkey sign-in sent to the secret agent");
+    match wait_for(broker, request).await {
+        Ok(answer) => Ok((id, answer)),
+        Err(e) => Err(fail(&e)),
+    }
+}
+
+/// Waits for the secret agent's answer to `request`.
+async fn wait_for(broker: &Broker, request: Uuid) -> Result<Value, String> {
     let deadline = Instant::now() + PAGE_WAIT;
     while Instant::now() < deadline {
         match broker.status(request) {
-            Some(Status::Ready { info: Some(answer) }) => return Ok((id, answer)),
+            Some(Status::Ready { info: Some(answer) }) => return Ok(answer),
             Some(Status::Ready { info: None }) => {
-                return Err(fail("The secret agent sent no assertion"))
+                return Err("The secret agent sent no answer".into())
             }
-            Some(Status::Failed { error }) => return Err(fail(&error)),
+            Some(Status::Failed { error }) => return Err(error),
             Some(Status::Pending { .. }) => tokio::time::sleep(Duration::from_millis(300)).await,
-            None => return Err(fail("The request was forgotten")),
+            None => return Err("The request was forgotten".into()),
         }
     }
-    Err(fail("The secret agent did not answer"))
+    Err("The secret agent did not answer".into())
+}
+
+/// Has the secret agent create the passkey the page asks for, in the entry the
+/// agent armed the session with. Gives the request id and the registration
+/// response, `{"error": ...}` when it was refused or failed (the page's create()
+/// then fails), or Null when the session is not armed for the site (the browser's
+/// own create() then).
+async fn create(
+    watchers: &Watchers,
+    broker: &Broker,
+    session: Uuid,
+    target: &str,
+    url: &str,
+    payload: &str,
+) -> Result<(Option<String>, Value), (Option<String>, String)> {
+    let req: Value =
+        serde_json::from_str(payload).map_err(|_| (None, "Unreadable request".to_string()))?;
+    let id = req["id"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 32 && s.chars().all(|c| c.is_ascii_alphanumeric()))
+        .map(str::to_string);
+    let fail = |e: &str| (id.clone(), e.to_string());
+    if id.is_none() {
+        return Err(fail("Unreadable request id"));
+    }
+    let rp_id = req["rpId"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let Some(arm) = watchers
+        .take_create(session, &rp_id)
+        .map_err(|e| fail(&e))?
+    else {
+        // Not armed for this: the browser's own prompt, as before.
+        return Ok((id, Value::Null));
+    };
+    let done = |result: Result<Value, String>| match result {
+        Ok(answer) => {
+            let hash = answer["id"].as_str().map(credential_id_hash);
+            watchers.finish_create(
+                session,
+                CreateOutcome {
+                    ok: true,
+                    entry: arm.entry.clone(),
+                    rp_id: rp_id.clone(),
+                    credential_id_hash: hash,
+                    error: None,
+                },
+            );
+            Ok((id.clone(), answer))
+        }
+        Err(e) => {
+            watchers.finish_create(
+                session,
+                CreateOutcome {
+                    ok: false,
+                    entry: arm.entry.clone(),
+                    rp_id: rp_id.clone(),
+                    credential_id_hash: None,
+                    error: Some(e.clone()),
+                },
+            );
+            // The page's create() fails with the reason instead of waiting for a
+            // prompt nobody can answer.
+            Ok((id.clone(), json!({ "error": e })))
+        }
+    };
+    let checked = (|| -> Result<String, String> {
+        let page = url::Url::parse(url)
+            .ok()
+            .filter(|u| {
+                u.scheme() == "https" || (u.scheme() == "http" && u.host_str() == Some("localhost"))
+            })
+            .ok_or_else(|| "The page has no secure web origin".to_string())?;
+        let host = page.host_str().unwrap_or_default();
+        if !secrets::rp_id_valid_for(host, &rp_id) {
+            return Err(format!("{host} may not ask for a passkey of {rp_id}"));
+        }
+        if !req["options"].is_object() || req["options"].to_string().len() > 64 * 1024 {
+            return Err("Bad registration options".to_string());
+        }
+        Ok(page.origin().ascii_serialization())
+    })();
+    let origin = match checked {
+        Ok(origin) => origin,
+        Err(e) => return done(Err(e)),
+    };
+    let request = match broker.start(
+        target.to_string(),
+        rp_id.clone(),
+        "create",
+        Some(arm.entry.clone()),
+        Signing {
+            origin: Some(origin),
+            options: Some(req["options"].clone()),
+            replace: arm.replace,
+            ..Signing::default()
+        },
+    ) {
+        Ok(request) => request,
+        Err(e) => return done(Err(e)),
+    };
+    info!(rp_id = %rp_id, "Agent passkey registration sent to the secret agent");
+    done(wait_for(broker, request).await)
 }
 
 /// One CDP connection, written from several tasks.
@@ -486,6 +786,8 @@ mod tests {
         let entry = |sites: Vec<String>, until| Armed {
             sites,
             until,
+            create: None,
+            last_create: None,
             generation: 0,
         };
         w.armed
@@ -507,6 +809,94 @@ mod tests {
             .unwrap()
             .insert(id, entry(vec!["github.com".into()], Instant::now()));
         assert!(w.hooked(id) && w.sites(id).is_empty());
+    }
+
+    fn armed_for_creation(w: &Watchers, id: Uuid, once: bool, secs: u64) {
+        w.armed.lock().unwrap().insert(
+            id,
+            Armed {
+                sites: Vec::new(),
+                until: Instant::now(),
+                create: Some(CreateArm::new(
+                    "Google gplay".into(),
+                    "google.com".into(),
+                    Instant::now() + Duration::from_secs(secs),
+                    false,
+                    once,
+                )),
+                last_create: None,
+                generation: 0,
+            },
+        );
+    }
+
+    #[test]
+    fn a_registration_is_claimed_for_its_site_and_one_shot_lapses() {
+        let w = Watchers::default();
+        let id = Uuid::new_v4();
+        // Not armed at all: the browser's own prompt.
+        assert!(w.take_create(id, "google.com").unwrap().is_none());
+        armed_for_creation(&w, id, true, 60);
+        // Another site is left to the browser.
+        assert!(w.take_create(id, "example.com").unwrap().is_none());
+        assert!(w.take_create(id, "evilgoogle.com").unwrap().is_none());
+        let arm = w.take_create(id, "accounts.google.com").unwrap().unwrap();
+        assert_eq!(arm.entry, "Google gplay");
+        // One at a time.
+        assert!(w.take_create(id, "google.com").is_err());
+        let outcome = |ok| CreateOutcome {
+            ok,
+            entry: arm.entry.clone(),
+            rp_id: "google.com".into(),
+            credential_id_hash: ok.then(|| credential_id_hash("AAEC")),
+            error: (!ok).then(|| "no".to_string()),
+        };
+        // A failure keeps the arm for another try.
+        w.finish_create(id, outcome(false));
+        assert_eq!(w.create_state(id)["armed"], true);
+        assert_eq!(w.create_state(id)["last"]["ok"], false);
+        assert!(w.take_create(id, "google.com").unwrap().is_some());
+        // Success of a one-shot arm ends it; the report stays.
+        w.finish_create(id, outcome(true));
+        assert!(w.take_create(id, "google.com").unwrap().is_none());
+        let state = w.create_state(id);
+        assert_eq!(state["armed"], false);
+        assert_eq!(state["last"]["ok"], true);
+        assert_eq!(
+            state["last"]["credential_id_hash"],
+            credential_id_hash("AAEC")
+        );
+        assert!(state.to_string().find("AAEC").is_none());
+    }
+
+    #[test]
+    fn a_repeating_registration_arm_survives_success_and_lapses_with_time() {
+        let w = Watchers::default();
+        let id = Uuid::new_v4();
+        armed_for_creation(&w, id, false, 60);
+        w.take_create(id, "google.com").unwrap().unwrap();
+        w.finish_create(
+            id,
+            CreateOutcome {
+                ok: true,
+                entry: "e".into(),
+                rp_id: "google.com".into(),
+                credential_id_hash: None,
+                error: None,
+            },
+        );
+        assert!(w.take_create(id, "google.com").unwrap().is_some());
+        w.disarm_create(id);
+        assert!(w.take_create(id, "google.com").unwrap().is_none());
+        armed_for_creation(&w, id, true, 0);
+        assert!(w.take_create(id, "google.com").unwrap().is_none());
+    }
+
+    #[test]
+    fn the_hook_answers_registrations() {
+        let h = hook();
+        assert!(h.contains("c.create = function"));
+        assert!(h.contains(r#"shim.credential(answer, "create")"#));
     }
 
     #[test]
@@ -578,5 +968,84 @@ mod tests {
         )
         .await);
         assert!(e.contains("No secret agent"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_registration_off_the_armed_site_or_page_is_left_or_refused() {
+        let broker = Broker::default();
+        let w = Watchers::default();
+        let id = Uuid::new_v4();
+        let req = |rp: &str| {
+            json!({ "id": "abc", "kind": "create", "rpId": rp, "options": {"challenge": "AAEC"} })
+                .to_string()
+        };
+        // Not armed: the browser's own prompt answers.
+        let (rid, answer) = create(
+            &w,
+            &broker,
+            id,
+            "T",
+            "https://google.com/",
+            &req("google.com"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rid.as_deref(), Some("abc"));
+        assert!(answer.is_null());
+        armed_for_creation(&w, id, true, 60);
+        // Armed for another site: left to the browser as well.
+        let (_, answer) = create(
+            &w,
+            &broker,
+            id,
+            "T",
+            "https://example.com/",
+            &req("example.com"),
+        )
+        .await
+        .unwrap();
+        assert!(answer.is_null());
+        // A page asking for a passkey of a site it is not on is refused, and the
+        // arm is kept for the real page.
+        let (_, answer) = create(
+            &w,
+            &broker,
+            id,
+            "T",
+            "https://evil.test/",
+            &req("google.com"),
+        )
+        .await
+        .unwrap();
+        assert!(answer["error"].as_str().unwrap().contains("may not ask"));
+        assert_eq!(w.create_state(id)["armed"], true);
+        // Plain http.
+        let (_, answer) = create(
+            &w,
+            &broker,
+            id,
+            "T",
+            "http://google.com/",
+            &req("google.com"),
+        )
+        .await
+        .unwrap();
+        assert!(answer["error"].as_str().unwrap().contains("secure"));
+        // Armed and right, but no secret agent polls this broker.
+        let (_, answer) = create(
+            &w,
+            &broker,
+            id,
+            "T",
+            "https://accounts.google.com/",
+            &req("google.com"),
+        )
+        .await
+        .unwrap();
+        assert!(answer["error"]
+            .as_str()
+            .unwrap()
+            .contains("No secret agent"));
+        assert_eq!(w.create_state(id)["last"]["ok"], false);
     }
 }

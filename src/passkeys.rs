@@ -55,6 +55,13 @@ pub struct Request {
     pub challenge: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allow: Vec<String>,
+    /// "create": the page's PublicKeyCredentialCreationOptions (binary fields
+    /// base64url), and whether an existing passkey of the entry for the site
+    /// may be replaced. `entry` names the vault login that receives the passkey.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replace: bool,
     /// "fill": the fields of the entry to fill (username, password, totp).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fields: Vec<String>,
@@ -100,6 +107,9 @@ pub struct Signing {
     pub origin: Option<String>,
     pub challenge: Option<String>,
     pub allow: Vec<String>,
+    /// "create": see `Request::options` and `Request::replace`.
+    pub options: Option<serde_json::Value>,
+    pub replace: bool,
 }
 
 fn inject() -> String {
@@ -176,6 +186,8 @@ impl Broker {
                 url: None,
                 challenge: signing.challenge,
                 allow: signing.allow,
+                options: signing.options,
+                replace: signing.replace,
                 fields: Vec::new(),
                 unlock: false,
                 query: None,
@@ -214,6 +226,8 @@ impl Broker {
                 url: a.url,
                 challenge: None,
                 allow: Vec::new(),
+                options: None,
+                replace: false,
                 fields: a.fields,
                 unlock: a.unlock,
                 query: a.query,

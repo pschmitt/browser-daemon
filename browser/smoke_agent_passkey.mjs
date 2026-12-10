@@ -1,6 +1,8 @@
 // Agent passkeys (POST /api/sessions/{id}/agent-passkey): an armed session's
 // navigator.credentials.get() is signed by the secret agent and answered in the
-// page; a site it was not armed for is left to the browser. Real daemon and
+// page; a site it was not armed for is left to the browser. A registration
+// (navigator.credentials.create()) is answered only while the session is armed
+// for it with a named entry and site, once. Real daemon and
 // Chromium (per-session Xvfb); a stand-in secret agent answers with a fixed
 // assertion. The node's browsers may not reach loopback, so the page is served
 // over HTTPS (a throwaway certificate, ignored by a Chromium wrapper) on this
@@ -42,6 +44,11 @@ const ASSERTION = {
   response: {clientDataJSON: 'e30', authenticatorData: 'AAAA', signature: 'c2ln', userHandle: 'dXNlcg'},
 };
 
+const CREATION = {
+  id: 'bmV3Y3JlZA', rawId: 'bmV3Y3JlZA', type: 'public-key', authenticatorAttachment: 'platform',
+  response: {clientDataJSON: 'e30', attestationObject: 'o2NmbXRkbm9uZQ', authenticatorData: 'AAAA', publicKey: 'AAAA', publicKeyAlgorithm: -7, transports: ['internal']},
+};
+
 const directory = await mkdtemp(join(tmpdir(), 'browser-agent-passkey-'));
 const children = [];
 let stopAgent = false;
@@ -69,7 +76,7 @@ try {
       if (!res || res.status !== 200) { await sleep(200); continue; }
       const req = await res.json();
       asked.push(req);
-      await fetch(`${base}/api/secret-agent/${req.id}`, {method: 'POST', headers, body: JSON.stringify(req.kind === 'assert' ? {ok: true, info: ASSERTION} : {ok: false, error: 'not here'})});
+      await fetch(`${base}/api/secret-agent/${req.id}`, {method: 'POST', headers, body: JSON.stringify(req.kind === 'assert' ? {ok: true, info: ASSERTION} : req.kind === 'create' ? {ok: true, info: CREATION} : {ok: false, error: 'not here'})});
     }
   })();
   await until(async () => (await fetch(`${base}/api/sessions/00000000-0000-0000-0000-000000000000/agent-passkey`, {method: 'POST', headers, body: JSON.stringify({sites: ['smoke.test']})})).status === 404);
@@ -112,6 +119,32 @@ try {
   await fetch(`${base}/api/sessions/${page.sessionId}/agent-passkey`, {method: 'POST', headers, body: JSON.stringify({sites: []})});
   assert.match(await evaluate(wsUrl, signIn), /^native:/);
   assert.equal(asked.length, 2);
+  // Registration: the browser's own create() until armed with an entry and site.
+  const register = `navigator.credentials.create({publicKey: {rp: {name: 'Smoke'}, user: {id: new Uint8Array([7, 7]), name: 'u', displayName: 'U'}, challenge: new Uint8Array([1, 2, 3, 4]), pubKeyCredParams: [{type: 'public-key', alg: -7}], authenticatorSelection: {userVerification: 'required'}, timeout: 2000}}).then(c => c.id + ':' + c.response.attestationObject.byteLength, e => 'native:' + e.name)`;
+  const arm = body => fetch(`${base}/api/sessions/${page.sessionId}/agent-passkey`, {method: 'POST', headers, body: JSON.stringify(body)});
+  assert.match(await evaluate(wsUrl, register), /^native:/);
+  assert.equal(asked.length, 2, 'an unarmed registration never reaches the vault');
+  assert.equal((await arm({create: {entry: '', site: lan}, seconds: 60})).status, 400, 'an entry is required');
+  assert.equal((await arm({create: {entry: 'Smoke entry', site: '*'}, seconds: 60})).status, 400, 'one site, no wildcard');
+  const armed = await (await arm({create: {entry: 'Smoke entry', site: lan}, seconds: 60})).json();
+  assert.equal(armed.armed, true);
+  assert.equal(armed.entry, 'Smoke entry');
+  await sleep(500);
+  assert.match(await evaluate(wsUrl, register), /^bmV3Y3JlZA:\d+$/);
+  assert.equal(asked.length, 3);
+  assert.equal(asked[2].kind, 'create');
+  assert.equal(asked[2].entry, 'Smoke entry');
+  assert.equal(asked[2].rp_id, lan);
+  assert.equal(asked[2].origin, new URL(pageURL).origin);
+  assert.equal(asked[2].options.challenge, 'AQIDBA');
+  assert.equal(asked[2].options.user.id, 'Bwc');
+  assert.equal(asked[2].options.user.name, 'u');
+  const state = await (await arm({create: {status: true}})).json();
+  assert.equal(state.armed, false, 'one-shot by default');
+  assert.equal(state.last.ok, true);
+  assert.match(state.last.credential_id_hash, /^[0-9a-f]{16}$/);
+  assert.match(await evaluate(wsUrl, register), /^native:/);
+  assert.equal(asked.length, 3);
   console.log('agent passkey smoke test passed');
   pages.close();
 } finally {

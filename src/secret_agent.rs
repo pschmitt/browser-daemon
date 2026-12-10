@@ -98,8 +98,27 @@ fn valid_request(req: &Request) -> Result<(), String> {
     if !host_like(&req.rp_id) {
         return Err("Bad host".into());
     }
-    if req.entry.as_deref().is_some_and(|e| !id_like(e)) {
+    // A creation names its entry by id or by name (rbw matches it; the name
+    // goes after `--`, never as an option).
+    let name_like = |s: &str| {
+        !s.trim().is_empty()
+            && s.len() <= 256
+            && !s.starts_with('-')
+            && !s.chars().any(char::is_control)
+    };
+    if req.entry.as_deref().is_some_and(|e| {
+        !if req.kind == "create" {
+            name_like(e)
+        } else {
+            id_like(e)
+        }
+    }) {
         return Err("Bad entry id".into());
+    }
+    if req.kind == "create"
+        && (req.entry.is_none() || req.options.is_none() || req.origin.is_none())
+    {
+        return Err("A passkey creation needs an entry, the page's options and origin".into());
     }
     if req.challenge.as_deref().is_some_and(|c| !b64url_like(c)) {
         return Err("Bad challenge".into());
@@ -244,6 +263,7 @@ async fn poll(
                     "fill" => fill(&node, &secret, &req, &client, &args).await.map(Some),
                     "copy" => copy(&node, &secret, &req, &client, &args).await.map(Some),
                     "assert" => assert(&node, &secret, &req, &client, &args).await.map(Some),
+                    "create" => create(&node, &secret, &req, &client, &args).await.map(Some),
                     "inject" => serve(&node, &secret, &req, &client, &args)
                         .await
                         .map(|()| None),
@@ -457,6 +477,58 @@ async fn assert(
             .to_string());
     }
     info!(rp_id = %req.rp_id, "Passkey assertion signed");
+    serde_json::from_slice(&out.stdout).map_err(|e| format!("Unexpected rbw output: {e}"))
+}
+
+/// Create a passkey for the page's registration request (rbw passkey create) in
+/// the entry the agent named; the answer (public data only) goes to the page,
+/// which answers navigator.credentials.create() with it. It always runs the rbw
+/// command, also where signing goes through the rbw API, which has no
+/// registration.
+async fn create(
+    node: &str,
+    secret: &str,
+    req: &Request,
+    client: &reqwest::Client,
+    args: &SecretAgentArgs,
+) -> Result<serde_json::Value, String> {
+    let origin = req.origin.as_deref().ok_or("No page origin")?;
+    let entry = req.entry.as_deref().ok_or("No entry named")?;
+    let options = req.options.as_ref().ok_or("No creation options")?;
+    ensure_unlocked(node, secret, req, client, args).await?;
+    let mut cmd = Command::new(&args.rbw);
+    cmd.args(["passkey", "create", "--origin", origin]);
+    if req.replace {
+        cmd.arg("--replace");
+    }
+    cmd.args(["--", entry]);
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("Could not run rbw: {e}"))?;
+    let mut stdin = child.stdin.take().ok_or("no stdin")?;
+    let body = options.to_string();
+    tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt as _;
+        let _ = stdin.write_all(body.as_bytes()).await;
+    });
+    let out = tokio::time::timeout(RBW_WAIT, child.wait_with_output())
+        .await
+        .map_err(|_| "rbw did not answer in time".to_string())?
+        .map_err(|e| format!("Could not run rbw: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(err
+            .lines()
+            .rfind(|l| !l.trim().is_empty())
+            .unwrap_or("rbw failed")
+            .trim()
+            .to_string());
+    }
+    info!(rp_id = %req.rp_id, "Passkey created");
     serde_json::from_slice(&out.stdout).map_err(|e| format!("Unexpected rbw output: {e}"))
 }
 

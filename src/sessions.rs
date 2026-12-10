@@ -391,6 +391,7 @@ impl AppState {
         if self.vault_allowed(session) {
             self.hook_passkeys(session);
         } else {
+            self.agent_passkeys.disarm_create(session.id);
             self.agent_passkeys.arm(
                 self.passkeys.clone(),
                 session.id,

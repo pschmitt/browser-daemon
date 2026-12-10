@@ -15,7 +15,8 @@
 //! script, which Playwright MCP would echo) and masked in later tool results.
 //! Only the entries named with `--allow-secret` (`*` for all) can be filled.
 //!
-//! `browser_passkey` arms the agent's browser for passkey sign-ins on the sites
+//! `browser_passkey_create` arms it for one passkey registration into a named vault
+//! entry (`rbw passkey create`). `browser_passkey` arms the agent's browser for passkey sign-ins on the sites
 //! named with `--allow-passkey`: the node has the secret agent sign them (see
 //! agent_passkeys.rs). `browser_ask_human` runs `--ask-human-cmd` with a link
 //! to the live view of the agent's own page, for what only a person may do.
@@ -663,6 +664,28 @@ fn own_tools_with(
             "annotations": { "title": "Passkey sign-in", "readOnlyHint": false }
         }));
     }
+    if !passkeys.is_empty() {
+        tools.push(json!({
+            "name": "browser_passkey_create",
+            "description": format!(
+                "Register a new passkey (WebAuthn create) into a vault login: call this before clicking a site's \"Create a passkey\" button. For the next minutes (default 5) the one `site`'s first passkey registration in this browser is answered by creating the passkey in the vault entry `entry` (a name or id you name explicitly; the entry is never picked for you), so later sign-ins work with browser_passkey. It answers once, then stops. The call returns right away: click the button, then call this tool again with status=true to see how it went (entry, site, a hash of the credential id; nothing secret). An entry that already holds a passkey for the site is refused unless replace=true. Sites: {}.",
+                if allows(passkeys, "*") { "any site".to_string() } else { passkeys.join(", ") }
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "entry": { "type": "string", "description": "The vault login (name or id) that receives the passkey. Required to arm." },
+                    "site": { "type": "string", "description": "The site (relying party, e.g. google.com; its subdomains count). Required to arm." },
+                    "minutes": { "type": "integer", "minimum": 0, "maximum": 30, "description": "How long to stay ready (default 5; 0 disarms)." },
+                    "replace": { "type": "boolean", "description": "Replace the entry's existing passkey for the site instead of refusing." },
+                    "repeat": { "type": "boolean", "description": "Answer every registration until the time is up, not just the first." },
+                    "status": { "type": "boolean", "description": "Only report whether it is armed and how the last registration went." }
+                },
+                "additionalProperties": false
+            },
+            "annotations": { "title": "Passkey registration", "readOnlyHint": false }
+        }));
+    }
     if !exports.is_empty() {
         let sites = if allows(exports, "*") {
             "any site".to_string()
@@ -848,6 +871,42 @@ fn evaluate_value(result: &Value) -> Result<String, String> {
         ),
         _ => Err("The element did not give a text value".into()),
     }
+}
+
+/// The registration state the node reports, as text for the agent: entry, site
+/// and a hash of the credential id, never anything secret.
+fn describe_create_state(state: &Value, report: bool) -> String {
+    let mut text = String::new();
+    if state["armed"].as_bool().unwrap_or(false) {
+        text.push_str(&format!(
+            "Armed: the next passkey registration on {} is created in the vault entry '{}' ({} s left). Click the site's \"Create a passkey\" button now, then call this tool with status=true.",
+            state["site"].as_str().unwrap_or("?"),
+            state["entry"].as_str().unwrap_or("?"),
+            state["seconds_left"].as_u64().unwrap_or(0)
+        ));
+    } else if report {
+        text.push_str("Not armed.");
+    } else {
+        text.push_str("Passkey registration is no longer answered from the vault.");
+    }
+    if let Some(last) = state.get("last").filter(|l| l.is_object()) {
+        if last["ok"].as_bool().unwrap_or(false) {
+            text.push_str(&format!(
+                " Last registration: created for {} in entry '{}', credential id hash {}. Check the page, then sign in with browser_passkey to prove it.",
+                last["rp_id"].as_str().unwrap_or("?"),
+                last["entry"].as_str().unwrap_or("?"),
+                last["credential_id_hash"].as_str().unwrap_or("?")
+            ));
+        } else {
+            text.push_str(&format!(
+                " Last registration failed for {} (entry '{}'): {}",
+                last["rp_id"].as_str().unwrap_or("?"),
+                last["entry"].as_str().unwrap_or("?"),
+                last["error"].as_str().unwrap_or("unknown error")
+            ));
+        }
+    }
+    text
 }
 
 fn parse_page_info(result: &Value) -> Option<(String, String, String)> {
@@ -1174,6 +1233,12 @@ impl State {
             }
             "browser_passkey" if !self.allow_passkeys.is_empty() => {
                 Ok(match self.passkey(&args).await {
+                    Ok(text) => text_result(text, false),
+                    Err(e) => text_result(e, true),
+                })
+            }
+            "browser_passkey_create" if !self.allow_passkeys.is_empty() => {
+                Ok(match self.passkey_create(&args).await {
                     Ok(text) => text_result(text, false),
                     Err(e) => text_result(e, true),
                 })
@@ -1579,6 +1644,68 @@ impl State {
             "For the next {minutes} minutes, passkey sign-ins of this browser on {} are signed from the vault (the user may have to unlock it on their phone first). Click the site's passkey sign-in now, then take a snapshot to see the result.",
             if sites.iter().any(|s| s == "*") { "any site".to_string() } else { sites.join(", ") }
         ))
+    }
+
+    /// `browser_passkey_create`: arms the session for one registration into the
+    /// named vault entry, or reports how it went.
+    async fn passkey_create(&self, args: &Value) -> Result<String, String> {
+        let arg = |k: &str| args[k].as_str().map(str::trim).filter(|s| !s.is_empty());
+        let status = args["status"].as_bool().unwrap_or(false);
+        let minutes = args["minutes"].as_u64().unwrap_or(5).min(30);
+        let site = arg("site").map(|s| s.trim_end_matches('.').to_ascii_lowercase());
+        let entry = arg("entry");
+        let create = if status {
+            json!({ "status": true })
+        } else if minutes == 0 {
+            json!({})
+        } else {
+            let entry = entry.ok_or("Name the vault entry that receives the passkey (`entry`)")?;
+            let site = site
+                .clone()
+                .ok_or("Name the site to register on (`site`)")?;
+            if !crate::agent_passkeys::site_allowed(&self.allow_passkeys, &site) {
+                return Err(format!(
+                    "Passkey registration on {site} is not open to agents here. Allowed: {}.",
+                    allowed(&self.allow_passkeys)
+                ));
+            }
+            json!({
+                "entry": entry,
+                "site": site,
+                "replace": args["replace"].as_bool().unwrap_or(false),
+                "repeat": args["repeat"].as_bool().unwrap_or(false),
+            })
+        };
+        let (child, page_id, _, _) = self.current_page().await?;
+        let session = self
+            .page_session(&child.target.url, &page_id)
+            .await
+            .ok_or("Could not tell which session the page is in")?;
+        let mut req = self
+            .http
+            .post(format!(
+                "{}/api/sessions/{session}/agent-passkey",
+                child.target.url.trim_end_matches('/')
+            ))
+            .json(&json!({ "create": create, "seconds": minutes * 60 }));
+        if let Some(s) = self.secret_for(&child.target.url) {
+            req = req.header("X-Browser-Cluster-Secret", s);
+        }
+        let res = req
+            .send()
+            .await
+            .map_err(|e| format!("{}: {e}", child.target.node))?;
+        if !res.status().is_success() {
+            let status = res.status();
+            let body: Value = res.json().await.unwrap_or_default();
+            return Err(format!(
+                "{} refused: {}",
+                child.target.node,
+                body["error"].as_str().unwrap_or(status.as_str())
+            ));
+        }
+        let state: Value = res.json().await.map_err(|e| e.to_string())?;
+        Ok(describe_create_state(&state, status || minutes == 0))
     }
 
     // ------------------------------------------------------------ logins
@@ -3574,7 +3701,7 @@ fn active_recording(ov: &MeshOverview, session: &str) -> Option<(String, String)
 /// Adds the behaviour hints MCP clients use to decide what needs confirming:
 /// (name, read only, destructive, idempotent, open world). Tools not listed keep what they have.
 fn apply_hints(tools: &mut [Value]) {
-    const HINTS: [(&str, bool, bool, bool, bool); 20] = [
+    const HINTS: [(&str, bool, bool, bool, bool); 21] = [
         ("browser_status", true, false, true, false),
         ("browser_profile_tabs", true, false, true, false),
         ("browser_use", false, true, false, false),
@@ -3591,6 +3718,7 @@ fn apply_hints(tools: &mut [Value]) {
         ("browser_fill_secret", false, false, false, true),
         ("browser_fill_card", false, false, false, true),
         ("browser_passkey", false, false, true, true),
+        ("browser_passkey_create", false, false, true, true),
         ("browser_export_auth", false, false, false, false),
         ("browser_fetch", false, true, false, true),
         ("browser_secret_to_file", false, false, false, false),
@@ -4718,7 +4846,23 @@ mod tests {
         assert!(!none.contains(&"browser_ask_human".to_string()));
         let both = names(own_tools(&[], &["microsoft.com".into()], true, &[]));
         assert!(both.contains(&"browser_passkey".to_string()));
+        assert!(both.contains(&"browser_passkey_create".to_string()));
+        assert!(!none.contains(&"browser_passkey_create".to_string()));
         assert!(both.contains(&"browser_ask_human".to_string()));
+    }
+
+    #[test]
+    fn registration_reports_hold_no_secrets() {
+        let armed = json!({ "armed": true, "entry": "Google gplay", "site": "google.com", "seconds_left": 120 });
+        let text = describe_create_state(&armed, false);
+        assert!(
+            text.contains("Google gplay") && text.contains("google.com") && text.contains("120")
+        );
+        let done = json!({ "armed": false, "last": { "ok": true, "entry": "Google gplay", "rp_id": "google.com", "credential_id_hash": "0011223344556677", "error": null } });
+        let text = describe_create_state(&done, true);
+        assert!(text.contains("0011223344556677") && text.contains("Not armed"));
+        let failed = json!({ "armed": true, "entry": "e", "site": "s", "seconds_left": 1, "last": { "ok": false, "entry": "e", "rp_id": "s", "error": "already has a passkey" } });
+        assert!(describe_create_state(&failed, false).contains("already has a passkey"));
     }
 
     #[test]

@@ -4,6 +4,12 @@
 
 ### Added
 
+* `browser_passkey_create entry=... site=...` registers a passkey
+  (`navigator.credentials.create()`) into a named vault login: the node's
+  secret agent runs `rbw passkey create` (rbw 2.53 and later), so later
+  sign-ins work with `browser_passkey`. Explicit entry and site, time-limited,
+  one-shot by default; the agent only learns the entry, site and a hash of the
+  credential id. A person's registration in the live view is not answered yet.
 * Live view: holding a finger still presses the left button and keeps it down
   until the finger lifts, so press-and-hold buttons work from a phone; moving
   meanwhile drags as before.

@@ -7,6 +7,7 @@
 - `browser_fill_secret` (only with `--allow-secret`): type a field of an [rbw](https://github.com/doy/rbw) vault entry (`password`, `username`, `totp` or a custom field) into a page field without the value reaching the agent. See below.
 - `browser_fill_card` (only with `--allow-card`): fill an RBW Card field into an authorized payment iframe without submitting the form.
 - `browser_passkey` (only with `--allow-passkey`): sign in with a passkey from the vault. See [Passkeys](#passkeys-browser_passkey).
+- `browser_passkey_create` (only with `--allow-passkey`): register a new passkey into a named vault entry. See [Passkey registration](#passkey-registration-browser_passkey_create).
 - `browser_ask_human` (only with `--ask-human-cmd`): ask the user to do something only a person may do, in the live view of the agent's own page. See [Asking the user](#asking-the-user-browser_ask_human).
 - `browser_export_auth` and `browser_fetch` (only with `--allow-export`): hand the login of a page (cookies, storage values) to the agent's other tools, or use it for one HTTP request, without the agent seeing it. See [Logins](#logins-browser_export_auth-and-browser_fetch).
 - `browser_secret_to_file` (only with `--allow-export`): take a secret a page shows (a client secret displayed once, an API key, a recovery code) into a private file, without the agent seeing it. See [A secret shown on a page](#a-secret-shown-on-a-page-browser_secret_to_file).
@@ -74,6 +75,20 @@ An agent cannot use the live view's passkey dialog, which waits for a person. `b
 - A locked vault is unlocked the way the secret agent always does it (`--unlock-webhook`, e.g. a phone prompt). A request it cannot answer (not armed for the site, no passkey, refused) goes to the browser's own `get()`. Autofill (conditional) requests are always left to the browser.
 - Chromium sessions only; the node needs a running secret agent.
 - Every assertion advances the passkey's counter in the vault. A Bitwarden client that also signs in to the site with that passkey, with an older counter, may then be rejected as a clone: allow only sites the agent's passkeys are meant for.
+
+## Passkey registration: `browser_passkey_create`
+
+Registering a passkey (`navigator.credentials.create()`, a site's "Create a passkey") has no live-view dialog an agent can answer either. `browser_passkey_create entry=ENTRY site=SITE` arms the agent's browser for exactly one registration, and the node's [secret agent](rbw.md#secret-agent) answers it with `rbw passkey create`: it generates an ES256 key, stores it as a Bitwarden FIDO2 credential in the vault login `ENTRY` and gives the page its registration response (attestation `none`). Later sign-ins then work with [`browser_passkey`](#passkeys-browser_passkey).
+
+1. Call `browser_passkey_create` with `entry` (the login's name or id, always named by you, never picked for you) and `site` (one relying party, e.g. `google.com`; no wildcard, and it must be allowed by `--allow-passkey`). `minutes` defaults to 5 (at most 30, `0` disarms).
+2. Click the site's "Create a passkey" button.
+3. Call it again with `status=true`: it reports whether it is still armed and how the last registration went (entry, site, a short hash of the credential id; nothing secret).
+
+- One-shot: the arm lapses after the first successful registration (`repeat=true` keeps it for the time). A failed one (refused by rbw, site wants a security key, ...) leaves it armed and fails the page's `create()` with the reason instead of showing a prompt nobody can answer. Requests for another site are left to the browser's own `create()`.
+- An entry that already holds a passkey for the site is refused unless `replace=true`. The vault is synchronized before the page is told it worked.
+- The origin and site come from the browser's target list, as for sign-ins. The key never leaves rbw.
+- Chromium sessions only; the node needs a running secret agent, whose rbw must have `rbw passkey create` (rbw 2.53 and later). The secret agent runs the rbw command for it even where signing goes through the rbw API, which has no registration yet.
+- Live view: a registration started by a person in the live view is not answered from the vault (no entry picker there yet); use the tool.
 
 ## Asking the user: `browser_ask_human`
 
