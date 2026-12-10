@@ -18,6 +18,18 @@ pub(crate) struct PasskeyRequest {
     pub(crate) challenge: Option<String>,
     #[serde(default)]
     pub(crate) allow: Vec<String>,
+    /// A registration (`navigator.credentials.create()`): the page's creation
+    /// options (binary fields base64url) go to the secret agent, which creates
+    /// the passkey in `entry` (a vault id), or in a new login (`new_entry`).
+    /// `replace`: the entry's passkey for the site may be replaced.
+    #[serde(default)]
+    pub(crate) create: bool,
+    #[serde(default)]
+    pub(crate) options: Option<serde_json::Value>,
+    #[serde(default)]
+    pub(crate) replace: bool,
+    #[serde(default)]
+    pub(crate) new_entry: bool,
 }
 
 /// A passkey approved in the live view: the secret agent puts it into the page.
@@ -38,10 +50,16 @@ pub(crate) async fn api_session_passkey(
         .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "Session not found"))?;
     state.vault_denied(&session)?;
     session.activity.touch();
-    let kind = match (req.find, &req.challenge) {
-        (true, _) => "find",
-        (false, Some(_)) => "assert",
-        (false, None) => "inject",
+    let kind = match (req.find, req.create, &req.challenge) {
+        (true, _, _) => "find",
+        (false, true, _) => "create",
+        (false, false, Some(_)) => "assert",
+        (false, false, None) => "inject",
+    };
+    let creation = if kind == "create" {
+        Some(creation_options(&req)?)
+    } else {
+        None
     };
     // The page comes from the browser's own page list, never from what the caller
     // says, and must be one of this session's. The origin to sign for and the rp_id
@@ -62,7 +80,8 @@ pub(crate) async fn api_session_passkey(
             format!("The page is not on {rp_id} or a subdomain of it"),
         ));
     }
-    let origin = (kind == "assert").then(|| page_url.origin().ascii_serialization());
+    let origin =
+        matches!(kind, "assert" | "create").then(|| page_url.origin().ascii_serialization());
     if !req.find {
         info!(session_id = %id, rp_id = %rp_id, kind, "Passkey approved in the live view");
     }
@@ -70,13 +89,55 @@ pub(crate) async fn api_session_passkey(
         origin,
         challenge: req.challenge,
         allow: req.allow,
-        ..passkeys::Signing::default()
+        // The relying party is the one checked above, whatever the options say.
+        options: creation.map(|mut options| {
+            if let Some(object) = options.as_object_mut() {
+                let rp = object.entry("rp").or_insert_with(|| serde_json::json!({}));
+                if let Some(rp) = rp.as_object_mut() {
+                    rp.insert("id".into(), serde_json::json!(rp_id));
+                } else {
+                    *rp = serde_json::json!({ "id": rp_id });
+                }
+            }
+            options
+        }),
+        replace: req.replace,
+        new_entry: req.new_entry,
     };
     let request = state
         .passkeys
         .start(req.page_id, rp_id, kind, req.entry, signing)
         .map_err(|e| api_error(StatusCode::SERVICE_UNAVAILABLE, &e))?;
     Ok(Json(serde_json::json!({ "request": request })))
+}
+
+/// The creation options of a registration request, checked for what the secret
+/// agent needs: an object of reasonable size, and an entry or a new login.
+fn creation_options(req: &PasskeyRequest) -> Result<serde_json::Value, ApiError> {
+    let options = req
+        .options
+        .clone()
+        .filter(|o| o.is_object() && o.to_string().len() <= 64 * 1024)
+        .ok_or_else(|| {
+            api_error(
+                StatusCode::BAD_REQUEST,
+                "A registration needs the page's creation options",
+            )
+        })?;
+    let entry = req.entry.as_deref().is_some_and(|e| !e.trim().is_empty());
+    if entry == req.new_entry {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "Name the vault entry that receives the passkey, or ask for a new login (not both)",
+        ));
+    }
+    if req.new_entry && req.replace {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "A new login has no passkey to replace",
+        ));
+    }
+    Ok(options)
 }
 
 /// A passkey approved in the live view of a shared browser's tab (with control):
@@ -718,4 +779,37 @@ pub(crate) async fn api_session_agent_passkey(
     Ok(Json(
         serde_json::json!({ "sites": sites, "seconds": if sites.is_empty() { 0 } else { seconds } }),
     ))
+}
+
+#[cfg(test)]
+mod create_tests {
+    use super::*;
+
+    fn request(entry: Option<&str>, new_entry: bool, replace: bool) -> PasskeyRequest {
+        serde_json::from_value(serde_json::json!({
+            "page_id": "1", "rp_id": "example.org", "create": true,
+            "options": { "challenge": "AQID" },
+            "entry": entry, "new_entry": new_entry, "replace": replace,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_registration_targets_an_entry_or_a_new_login() {
+        assert!(creation_options(&request(Some("abc"), false, true)).is_ok());
+        assert!(creation_options(&request(None, true, false)).is_ok());
+        assert!(creation_options(&request(None, false, false)).is_err());
+        assert!(creation_options(&request(Some("abc"), true, false)).is_err());
+        assert!(
+            creation_options(&request(None, true, true)).is_err(),
+            "nothing to replace"
+        );
+    }
+
+    #[test]
+    fn a_registration_needs_the_pages_options() {
+        let mut r = request(Some("abc"), false, false);
+        r.options = None;
+        assert!(creation_options(&r).is_err());
+    }
 }

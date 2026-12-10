@@ -116,9 +116,12 @@ fn valid_request(req: &Request) -> Result<(), String> {
         return Err("Bad entry id".into());
     }
     if req.kind == "create"
-        && (req.entry.is_none() || req.options.is_none() || req.origin.is_none())
+        && (req.entry.is_none() == !req.new_entry || req.options.is_none() || req.origin.is_none())
     {
-        return Err("A passkey creation needs an entry, the page's options and origin".into());
+        return Err(
+            "A passkey creation needs the page's options and origin, and an entry or a new login (not both)"
+                .into(),
+        );
     }
     if req.challenge.as_deref().is_some_and(|c| !b64url_like(c)) {
         return Err("Bad challenge".into());
@@ -493,7 +496,7 @@ async fn create(
     args: &SecretAgentArgs,
 ) -> Result<serde_json::Value, String> {
     let origin = req.origin.as_deref().ok_or("No page origin")?;
-    let entry = req.entry.as_deref().ok_or("No entry named")?;
+    let entry = req.entry.as_deref();
     let options = req.options.as_ref().ok_or("No creation options")?;
     ensure_unlocked(node, secret, req, client, args).await?;
     let mut cmd = Command::new(&args.rbw);
@@ -501,7 +504,10 @@ async fn create(
     if req.replace {
         cmd.arg("--replace");
     }
-    cmd.args(["--", entry]);
+    match entry {
+        Some(entry) => cmd.args(["--", entry]),
+        None => cmd.arg("--new"),
+    };
     let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1163,6 +1169,28 @@ mod tests {
         );
         bad.challenge = Some("a b".into());
         assert!(valid_request(&bad).is_err());
+    }
+
+    #[test]
+    fn a_registration_names_an_entry_or_a_new_login() {
+        let create = |entry: Option<&str>, new_entry: bool| {
+            let mut r = req();
+            r.kind = "create".into();
+            r.entry = entry.map(Into::into);
+            r.new_entry = new_entry;
+            r.origin = Some("https://login.example.com".into());
+            r.options = Some(serde_json::json!({ "challenge": "AQID" }));
+            r
+        };
+        assert!(
+            valid_request(&create(Some("00000000-0000-0000-0000-000000000001"), false)).is_ok()
+        );
+        assert!(valid_request(&create(None, true)).is_ok());
+        assert!(valid_request(&create(None, false)).is_err(), "no target");
+        assert!(
+            valid_request(&create(Some("00000000-0000-0000-0000-000000000001"), true)).is_err(),
+            "both targets"
+        );
     }
 
     #[test]

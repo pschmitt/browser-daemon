@@ -243,7 +243,36 @@ try {
   await view.evaluate(`passkeyAgent = async () => ({locked:true}); void askPasskey({rpId:'locked.example',challenge:'AQID',allow:[]}); true`);
   await until(() => prompt(`document.querySelector('.passkey-locked')?.textContent === 'Unlock and continue'`));
   assert.equal(await prompt(`document.querySelectorAll('.passkey-choice').length`), 0);
-  await view.evaluate(`document.getElementById('passkeyDialog').close('cancel'); passkeyAgent = window.__savedPasskeyAgent; true`);
+  await view.evaluate(`document.getElementById('passkeyDialog').close('cancel'); true`);
+  // A registration started from the view: the prompt names the site and user, lists
+  // the vault's logins (one already holds a passkey: replacing needs a second click)
+  // and the chosen entry, with replace, reaches the secret agent with the page's options.
+  const loginsTaken = agent('/secret-agent/next').then(r => r.json());
+  await view.evaluate(`window.__made = null; passkeyAgent = async (_rp, find, _note, entry, extra) => { if (find) return [{id:'work',name:'Example Work',user:'alice-work'}]; window.__made = {entry, extra}; return {created: true}; }; void askPasskeyCreate({rpId:'example.org', user:{name:'alice', displayName:'Alice'}, options:{challenge:'AQID'}}); true`);
+  const logins = await loginsTaken;
+  assert.equal(logins.kind, 'logins');
+  await agent(`/secret-agent/${logins.id}`, {method: 'POST', body: JSON.stringify({ok: true, info: [{id: 'personal', name: 'Example', user: 'alice'}, {id: 'work', name: 'Example Work', user: 'alice-work'}]})});
+  await until(() => prompt(`document.querySelectorAll('.passkey-choice').length === 3 && document.getElementById('approval-title').textContent === 'Create a passkey'`));
+  assert.equal(await prompt(`document.getElementById('approval-origin').textContent`), 'example.org \u00b7 alice');
+  await prompt(`[...document.querySelectorAll('#approval-items .passkey-choice')].find(b => b.textContent.includes('Example Work')).click(); true`);
+  assert.equal(await view.evaluate(`window.__made`), null, 'replacing asks twice');
+  await prompt(`[...document.querySelectorAll('#approval-items .passkey-choice')].find(b => b.textContent.includes('Example Work')).click(); true`);
+  await until(() => view.evaluate(`window.__made?.entry === 'work' && window.__made.extra.replace === true && window.__made.extra.create === true && !document.getElementById('passkeyDialog').open`));
+  // A new login, and Cancel.
+  const answerLogins = async (taken) => { const job = await taken; await agent(`/secret-agent/${job.id}`, {method: 'POST', body: JSON.stringify({ok: true, info: []})}); };
+  let again2 = agent('/secret-agent/next').then(r => r.json());
+  await view.evaluate(`window.__made = null; void askPasskeyCreate({rpId:'example.org', user:{name:'alice'}, options:{challenge:'AQID'}}); true`);
+  await answerLogins(again2);
+  await until(() => prompt(`!document.getElementById('create-new').hidden`));
+  await prompt(`document.getElementById('create-new').click(); true`);
+  await until(() => view.evaluate(`window.__made?.entry === null && window.__made.extra.new_entry === true`));
+  again2 = agent('/secret-agent/next').then(r => r.json());
+  await view.evaluate(`window.__made = null; void askPasskeyCreate({rpId:'example.org', user:{name:'alice'}, options:{challenge:'AQID'}}).then((a) => { window.__answer = a; }); true`);
+  await answerLogins(again2);
+  await until(() => prompt(`!document.getElementById('create-new').hidden`));
+  await prompt(`document.getElementById('cancel-passkey').click(); true`);
+  await until(() => view.evaluate(`window.__answer === false && window.__made === null`));
+  await view.evaluate(`passkeyAgent = window.__savedPasskeyAgent; true`);
   // The toolbar button opens the vault popover for the page's site, which asks
   // the secret agent (played here) through the view and lists what it found;
   // Escape in the frame closes it again.

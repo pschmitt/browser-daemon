@@ -1443,7 +1443,7 @@ const PASSKEY_HOOK = `${PASSKEY_SHIM}
   const viewed = () => Date.now() - (globalThis.__bdPasskeyAlive || 0) < 8000;
   // Extensions such as rbw install their own handler after document creation.
   // Refresh from the live-view heartbeat, wrapping their handler as our fallback.
-  const repair = () => {
+  const repairGet = () => {
     if (c.get === current) return;
     const get = c.get.bind(c);
     const hook = function (opts) {
@@ -1485,6 +1485,50 @@ const PASSKEY_HOOK = `${PASSKEY_SHIM}
     Object.defineProperty(c, "get", { configurable: true, writable: true, value: hook });
     current = hook;
   };
+  // A registration (create(): a site's "Create a passkey") started from this view: the
+  // view offers to save it to a vault login. Answers as for get(): true = the browser's
+  // own way, false = cancelled, an object = the registration to resolve with.
+  let currentCreate;
+  const repairCreate = () => {
+    if (typeof c.create !== "function" || c.create === currentCreate) return;
+    const create = c.create.bind(c);
+    const hook = function (opts) {
+      if (hook !== currentCreate) return create(opts);
+      const pk = opts && opts.publicKey;
+      if (!pk || !viewed() || typeof globalThis.__bdPasskey !== "function") return create(opts);
+      const id = Math.random().toString(36).slice(2);
+      let req;
+      try {
+        const sel = pk.authenticatorSelection || {};
+        req = { id, kind: "create", rpId: (pk.rp && pk.rp.id) || location.hostname, user: { name: String(pk.user.name || ""), displayName: String(pk.user.displayName || "") }, options: {
+          rp: { id: pk.rp && pk.rp.id, name: pk.rp && pk.rp.name },
+          user: { id: b64url(pk.user.id), name: pk.user.name, displayName: pk.user.displayName },
+          challenge: b64url(pk.challenge),
+          pubKeyCredParams: (pk.pubKeyCredParams || []).map((x) => ({ type: x.type, alg: x.alg })),
+          excludeCredentials: (pk.excludeCredentials || []).map((x) => ({ type: x.type, id: b64url(x.id) })),
+          authenticatorSelection: { authenticatorAttachment: sel.authenticatorAttachment, residentKey: sel.residentKey, requireResidentKey: sel.requireResidentKey, userVerification: sel.userVerification },
+          extensions: { enforceCredentialProtectionPolicy: !!(pk.extensions && pk.extensions.enforceCredentialProtectionPolicy) },
+          attestation: pk.attestation,
+        } };
+      } catch { return create(opts); }
+      return new Promise((go, fail) => {
+        waiting.set(id, go);
+        // Nobody answered: the registration fails, as a closed browser dialog does.
+        setTimeout(() => globalThis.__bdPasskeyAnswer(id, false), 330000);
+        opts.signal?.addEventListener("abort", () => {
+          if (!waiting.delete(id)) return;
+          try { globalThis.__bdPasskey(JSON.stringify({ id, cancel: true })); } catch {}
+          fail(opts.signal.reason ?? new DOMException("The operation was aborted.", "AbortError"));
+        }, { once: true });
+        try { globalThis.__bdPasskey(JSON.stringify(req)); } catch { globalThis.__bdPasskeyAnswer(id); }
+      }).then((answer) => answer === true ? create(opts)
+        : answer && typeof answer === "object" ? shim.credential(answer, "create")
+        : Promise.reject(new DOMException("The operation either timed out or was not allowed.", "NotAllowedError")));
+    };
+    Object.defineProperty(c, "create", { configurable: true, writable: true, value: hook });
+    currentCreate = hook;
+  };
+  const repair = () => { repairGet(); repairCreate(); };
   // The vault is a platform authenticator: say so, or sites warn of partial passkey support.
   if (globalThis.PublicKeyCredential) shim.patchPlatformAuthenticator(async () => true);
   globalThis.__bdPasskeyRepair = repair;
@@ -2288,6 +2332,13 @@ function passkeyRequested(d, payload) {
   let req;
   try { req = JSON.parse(payload); } catch { return; }
   if (req.cancel) { if (passkeyOffer?.req.id === req.id) showPasskeyOffer(null); return; }
+  // A registration: only one the user started here (as for a sign-in), and only in
+  // a session of this node (a shared browser's own extension handles its tab).
+  if (req.kind === "create") {
+    if (sharedBrowserId || !(performance.now() - (d.lastInput || -1e9) < 15000)) { d.passkeyAnswer(req.id, true); return; }
+    d.h.passkeyCreate(req).then((answer) => d.passkeyAnswer(req.id, answer), () => d.passkeyAnswer(req.id, false));
+    return;
+  }
   // A conditional request waits for the person: the view offers it (no input needed).
   if (req.conditional) { showPasskeyOffer({ d, req }); return; }
   if (!(performance.now() - (d.lastInput || -1e9) < 15000)) { d.passkeyAnswer(req.id, true); return; }
@@ -2365,6 +2416,31 @@ async function askPasskey({ rpId, challenge, allow }) {
     return result;
   } catch (err) {
     toast(`No passkey: ${err.message}`, 5000);
+    return false;
+  }
+}
+
+// A page's registration (create()), started from this view: the extension's prompt
+// picks the login that receives the passkey (or a new one), then the secret agent
+// creates it there (rbw passkey create) and the page's hook answers with the result.
+// Answers as askPasskey: true = the browser's own way, false = cancelled, an object =
+// the registration. Nothing secret passes here: only public data comes back.
+let passkeyCreatePending = null;
+async function askPasskeyCreate({ rpId, user, options }) {
+  const answer = await extAskPasskey(rpId, { user: user?.name || "", displayName: user?.displayName || "" });
+  if (!answer || answer.device) return true;
+  if (!answer.use || !vaultReady()) return false;
+  const named = answer.newEntry ? "a new login" : "your vault";
+  toast(`Creating the passkey for ${rpId} in ${named}…`, 0);
+  try {
+    let shown = "";
+    const onNote = (note) => { if (note !== shown) { shown = note; toast(`${rpId}: ${note}`, 0); } };
+    const result = await passkeyAgent(rpId, false, onNote, answer.newEntry ? null : answer.entry,
+      { create: true, options, replace: answer.replace === true, new_entry: answer.newEntry === true });
+    toast(`Passkey for ${rpId} saved to your vault`);
+    return result;
+  } catch (err) {
+    toast(`No passkey created: ${err.message}`, 6000);
     return false;
   }
 }
@@ -2480,6 +2556,7 @@ const handlers = {
       .catch(() => toast("The page copied text, but this browser blocked the clipboard", 3000));
   },
   passkey: (req) => (passkeyPending ||= askPasskey(req).finally(() => { passkeyPending = null; })),
+  passkeyCreate: (req) => (passkeyCreatePending ||= askPasskeyCreate(req).finally(() => { passkeyCreatePending = null; })),
   close: (d) => {
     if (d !== drv) return;   // a replaced driver shutting down
     recoverClosedTab(d);
@@ -6442,7 +6519,8 @@ addEventListener("message", (e) => {
       break;
     case "passkey.answer":
       if (f === extPasskey && f.prompt && f.prompt.id === m.id) {
-        f.prompt.done({ use: m.use === true, device: m.device === true, entry: typeof m.entry === "string" ? m.entry : null });
+        f.prompt.done({ use: m.use === true, device: m.device === true, entry: typeof m.entry === "string" ? m.entry : null,
+          replace: m.replace === true, newEntry: m.newEntry === true });
       }
       break;
   }
@@ -6503,6 +6581,12 @@ async function extRequest(f, m) {
       result = await extFavicon(m.url);
     } else if (m.kind === "passkey.find" && f.slot === "passkey" && f.prompt) {
       result = await passkeyAgent(f.prompt.rpId, true, note, null, {}, ac.signal);
+    } else if (m.kind === "passkey.logins" && f.slot === "passkey" && f.prompt?.create) {
+      // The registration prompt's login picker: the page's site first, or a search
+      // of the vault. Metadata only. Unlocking is from the phone, never a typed password.
+      if (!pageHost() || !vaultReady()) throw new Error("There is no page");
+      const query = typeof m.query === "string" && m.query.trim() ? m.query.trim().slice(0, 200) : null;
+      result = await vaultCall({ unlock: m.unlock === true, query }, note, ac.signal);
     } else {
       throw new Error(`Not a request this extension may make: ${m.kind}`);
     }
@@ -6549,7 +6633,7 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape" && extOpen)
 
 // The passkey prompt: {use, entry} once answered (closing it is "no"), or null
 // when no extension asks about passkeys.
-async function extAskPasskey(rpId) {
+async function extAskPasskey(rpId, create = null) {
   await extLoaded;
   const f = extPasskey;
   if (!f) return null;
@@ -6564,10 +6648,11 @@ async function extAskPasskey(rpId) {
       if (dlg.open) dlg.close();
       resolve(answer);
     };
-    f.prompt = { id, rpId, done };
+    f.prompt = { id, rpId, done, create: !!create };
+    dlg.setAttribute("aria-label", create ? "Create a passkey" : "Sign in with a passkey");
     dlg.showModal();
     f.iframe.focus();
-    extPost(f, "passkey", { id, site: rpId, warning: publicWarning("passkey") });
+    extPost(f, create ? "passkey.create" : "passkey", { id, site: rpId, ...(create || {}), warning: publicWarning("passkey") });
   });
 }
 

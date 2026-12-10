@@ -29,7 +29,7 @@ Requests and what the agent runs for them:
 | `copy` | a login's copy button or menu | `rbw get --raw <id>`, `rbw code <id>` for a one-time code |
 | `find` | the passkey dialog: which entry would sign in | `rbw passkey find --rp-id <site>` (one batched decrypt, no sync: rbw 2.30 and later) |
 | `assert` | approving a passkey (any session or shared browser), or an AI agent's passkey sign-in ([`browser_passkey`](mcp.md#passkeys-browser_passkey)) | `rbw passkey assert --rp-id <site> --origin <origin> --challenge <challenge>` |
-| `create` | an AI agent's passkey registration ([`browser_passkey_create`](mcp.md#passkey-registration-browser_passkey_create)) | `rbw passkey create --origin <origin> [--replace] -- <entry>` (the page's creation options on stdin) |
+| `create` | an AI agent's passkey registration ([`browser_passkey_create`](mcp.md#passkey-registration-browser_passkey_create)), or one a person approves in the live view | `rbw passkey create --origin <origin> [--replace] (-- <entry> \| --new)` (the page's creation options on stdin) |
 | `inject` | (API only; the live view no longer asks for it) | `rbw passkey inject --rp-id <site> --cdp-url <node> --page-id <page>` |
 
 ### Finding logins

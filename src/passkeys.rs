@@ -62,6 +62,9 @@ pub struct Request {
     pub options: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub replace: bool,
+    /// "create": save the passkey to a new login instead of `entry`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub new_entry: bool,
     /// "fill": the fields of the entry to fill (username, password, totp).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fields: Vec<String>,
@@ -110,6 +113,7 @@ pub struct Signing {
     /// "create": see `Request::options` and `Request::replace`.
     pub options: Option<serde_json::Value>,
     pub replace: bool,
+    pub new_entry: bool,
 }
 
 fn inject() -> String {
@@ -188,6 +192,7 @@ impl Broker {
                 allow: signing.allow,
                 options: signing.options,
                 replace: signing.replace,
+                new_entry: signing.new_entry,
                 fields: Vec::new(),
                 unlock: false,
                 query: None,
@@ -228,6 +233,7 @@ impl Broker {
                 allow: Vec::new(),
                 options: None,
                 replace: false,
+                new_entry: false,
                 fields: a.fields,
                 unlock: a.unlock,
                 query: a.query,

@@ -9,7 +9,12 @@
   secret agent runs `rbw passkey create` (rbw 2.53 and later), so later
   sign-ins work with `browser_passkey`. Explicit entry and site, time-limited,
   one-shot by default; the agent only learns the entry, site and a hash of the
-  credential id. A person's registration in the live view is not answered yet.
+  credential id.
+* A passkey registration a person starts in the live view is answered from the
+  vault too: the passkey prompt shows the site, the request's user name and a
+  login picker (the site's logins or a vault search, or a new login), replaces an
+  existing passkey only after a second click, and Cancel fails `create()` with
+  `NotAllowedError`. Needs rbw 2.53 or later (`rbw passkey create --new`).
 * Live view: holding a finger still presses the left button and keeps it down
   until the finger lifts, so press-and-hold buttons work from a phone; moving
   meanwhile drags as before.
