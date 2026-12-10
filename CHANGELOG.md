@@ -24,6 +24,13 @@
 
 ### Changed
 
+* Live view with an AI agent at work: a passkey request, file chooser or
+  dialog the agent caused is left to the agent and shown as a note with
+  **Handle it myself**, instead of the view's prompt taking it over; passkey
+  requests on a site the agent armed for go to the agent. The node reports the
+  agent's last action and arming at `GET /api/sessions/{id}/agent`. See
+  [docs/live-view.md](docs/live-view.md#agent-or-person).
+
 * Live view: right-click on touch is now a two-finger tap; a held finger no
   longer right-clicks when it lifts.
 

@@ -1377,3 +1377,59 @@ test('a frame decoded after a tab switch cannot replace the selected picture', a
   await context.drawFrame('selected', {});
   assert.deepEqual(rendered, ['selected']);
 });
+
+test('the live view leaves what the AI agent caused to the agent', async () => {
+  const html = readFileSync(new URL('../handoff.html', import.meta.url), 'utf8');
+  const start = html.indexOf('const PERSON_WINDOW');
+  const end = html.indexOf('// The page\'s conditional passkey request', start);
+  assert.ok(start >= 0 && end > start);
+  const box = {hidden: true, children: new Set(), get childElementCount() { return this.children.size; }, append(el) { this.children.add(el); el.parent = this; }};
+  const element = () => ({append() {}, remove() { this.parent?.children.delete(this); }, setAttribute() {}});
+  let state = {agent_ms_ago: null, passkey_armed: false, create_armed: false};
+  const toasts = [], asked = [], answers = [];
+  const context = vm.createContext({
+    performance, setInterval, clearInterval, encodeURIComponent,
+    sharedBrowserId: null, target: {sessionId: 's1'}, authHeaders: () => ({}),
+    fetch: async () => ({ok: true, json: async () => state}),
+    $: id => (id === 'agentNotes' ? box : null), document: {createElement: element},
+    toast: text => toasts.push(text), showPasskeyOffer() {}, passkeyOffer: null, drv: null,
+  });
+  vm.runInContext(html.slice(start, end), context);
+  const d = {
+    lastInput: -1e9, shared: false,
+    passkeyAnswer: (id, answer) => answers.push([id, answer]),
+    h: {passkey: async req => { asked.push(req.id); return true; }, passkeyCreate: async req => { asked.push(req.id); return true; }},
+  };
+  context.drv = d;
+  const now = performance.now();
+
+  // causedBy: the person's recent input wins over an older agent action, and the other way round.
+  assert.equal(context.causedBy({lastInput: now - 1000}, {agent_ms_ago: 5000}), 'person');
+  assert.equal(context.causedBy({lastInput: now - 5000}, {agent_ms_ago: 1000}), 'agent');
+  assert.equal(context.causedBy({lastInput: -1e9}, {agent_ms_ago: null}), null);
+  assert.equal(context.causedBy({lastInput: -1e9}, {agent_ms_ago: 10 * 60000}), null);
+
+  // Armed for the site: straight to the agent's hook.
+  state = {agent_ms_ago: 500, passkey_armed: true, create_armed: false};
+  await context.passkeyRequested(d, JSON.stringify({id: 'a', rpId: 'github.com'}));
+  assert.deepEqual(answers.pop(), ['a', true]);
+  assert.equal(asked.length, 0);
+
+  // Caused by the agent, not armed: held with a note, released once the agent arms.
+  state = {agent_ms_ago: 500, passkey_armed: false, create_armed: false};
+  await context.passkeyRequested(d, JSON.stringify({id: 'b', kind: 'create', rpId: 'example.org', user: {}}));
+  assert.equal(box.childElementCount, 1);
+  assert.equal(answers.length, 0);
+  state = {agent_ms_ago: 800, passkey_armed: false, create_armed: true};
+  await new Promise(resolve => setTimeout(resolve, 1700));
+  assert.deepEqual(answers.pop(), ['b', true]);
+  assert.equal(box.childElementCount, 0);
+
+  // The person's own: claimed and asked in the view.
+  d.lastInput = performance.now();
+  state = {agent_ms_ago: 60000, passkey_armed: false, create_armed: false};
+  await context.passkeyRequested(d, JSON.stringify({id: 'c', rpId: 'example.org'}));
+  assert.deepEqual(answers.shift(), ['c', 'claim']);
+  assert.deepEqual(asked, ['c']);
+  context.clearAgentNotes();
+});

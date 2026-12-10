@@ -458,6 +458,13 @@
   #pkOffer { position: absolute; top: 10px; left: 50%; transform: translateX(-50%); z-index: 4; display: flex; align-items: center; gap: 8px; max-width: calc(100% - 24px);
     padding: 10px 16px; border-radius: 999px; border: 0; background: var(--accent); color: #fff; font: 600 14px/1.2 system-ui, sans-serif; cursor: pointer; box-shadow: 0 4px 16px #0005; }
   #pkOffer span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  /* What the AI agent's page asks for (see agentNote): a note, not a prompt. */
+  #agentNotes { position: absolute; top: 10px; left: 50%; transform: translateX(-50%); z-index: 4; display: flex; flex-direction: column; align-items: center; gap: 6px; max-width: calc(100% - 24px); pointer-events: none; }
+  #agentNotes[hidden] { display: none; }
+  .agent-note { display: flex; align-items: center; gap: 10px; max-width: 100%; padding: 6px 6px 6px 14px; border-radius: 999px; pointer-events: auto;
+    border: 1px solid var(--line); background: color-mix(in oklab, var(--bar) 90%, transparent); color: var(--fg); font: 13px/1.3 system-ui, sans-serif; box-shadow: 0 4px 16px #0004; backdrop-filter: blur(6px); }
+  .agent-note span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .agent-note .btn-xs { flex: none; }
   #touchDot { position: absolute; width: 30px; height: 30px; margin: -15px 0 0 -15px; border-radius: 50%; pointer-events: none; z-index: 3;
     background: rgba(255, 255, 255, .28); border: 2px solid rgba(255, 255, 255, .85); box-shadow: 0 0 0 1px rgba(0, 0, 0, .35); }
   @keyframes ripple { from { opacity: .9; transform: scale(.4); } to { opacity: 0; transform: scale(1.5); } }
@@ -912,6 +919,7 @@
   <div id="touchDot" hidden></div>
   <button id="zoomReset" type="button" hidden title="Back to the whole page">100%</button>
   <button id="pkOffer" type="button" hidden><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="4"/><path d="M10.8 12.2L20 3M16 7l3 3M14 9l2 2"/></svg><span id="pkOfferText"></span></button>
+  <div id="agentNotes" aria-live="polite" hidden></div>
   <div id="switching" hidden><div class="spin"></div><span id="switchingText">Loading tab…</span></div>
   <div id="overlay">
     <div id="ovGhost" hidden aria-hidden="true"><div class="track"></div><i class="hurdle"></i><i class="hurdle h2"></i>
@@ -1438,8 +1446,14 @@ const PASSKEY_HOOK = `${PASSKEY_SHIM}
   const b64url = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf.buffer ? buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) : buf)))
     .replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/, "");
   // answer: true = let the browser handle it (its authenticator has the passkey now),
-  // false = cancelled, an object = the signed assertion to resolve with.
-  globalThis.__bdPasskeyAnswer = (id, answer = true) => { const go = waiting.get(id); waiting.delete(id); go?.(answer); };
+  // false = cancelled, an object = the signed assertion to resolve with; "claim" = a
+  // person answers it in the view (kept even while the view is away, e.g. for a phone unlock).
+  const claimed = new Set();
+  globalThis.__bdPasskeyAnswer = (id, answer = true) => {
+    if (answer === "claim") { if (waiting.has(id)) claimed.add(id); return; }
+    claimed.delete(id);
+    const go = waiting.get(id); waiting.delete(id); go?.(answer);
+  };
   const viewed = () => Date.now() - (globalThis.__bdPasskeyAlive || 0) < 8000;
   // Extensions such as rbw install their own handler after document creation.
   // Refresh from the live-view heartbeat, wrapping their handler as our fallback.
@@ -1470,13 +1484,11 @@ const PASSKEY_HOOK = `${PASSKEY_SHIM}
           try { globalThis.__bdPasskey(JSON.stringify({ id, cancel: true })); } catch {}
           fail(opts.signal.reason ?? new DOMException("The operation was aborted.", "AbortError"));
         }, { once: true });
-        // A held conditional request goes back to the browser once nobody watches.
-        if (conditional) {
-          const check = setInterval(() => {
-            if (!waiting.has(id)) clearInterval(check);
-            else if (!viewed()) { clearInterval(check); globalThis.__bdPasskeyAnswer(id); }
-          }, 4000);
-        }
+        // A held request goes back to the browser (and the agent's hook) once nobody watches.
+        const check = setInterval(() => {
+          if (!waiting.has(id)) clearInterval(check);
+          else if (!viewed() && !claimed.has(id)) { clearInterval(check); globalThis.__bdPasskeyAnswer(id); }
+        }, 4000);
         try { globalThis.__bdPasskey(JSON.stringify(req)); } catch { globalThis.__bdPasskeyAnswer(id); }
       }).then((answer) => answer === true ? get(opts)
         : answer && typeof answer === "object" ? shim.credential(answer, "get")
@@ -1515,6 +1527,11 @@ const PASSKEY_HOOK = `${PASSKEY_SHIM}
         waiting.set(id, go);
         // Nobody answered: the registration fails, as a closed browser dialog does.
         setTimeout(() => globalThis.__bdPasskeyAnswer(id, false), 330000);
+        // Nobody watches any more: the browser's own way (the agent's hook, if armed).
+        const check = setInterval(() => {
+          if (!waiting.has(id)) clearInterval(check);
+          else if (!viewed() && !claimed.has(id)) { clearInterval(check); globalThis.__bdPasskeyAnswer(id); }
+        }, 4000);
         opts.signal?.addEventListener("abort", () => {
           if (!waiting.delete(id)) return;
           try { globalThis.__bdPasskey(JSON.stringify({ id, cancel: true })); } catch {}
@@ -1551,7 +1568,7 @@ class CdpDriver {
     this.ready = this.cdp.ready;
   }
   isOpen() { return this.cdp.ws.readyState === WebSocket.OPEN || this.cdp.ws.readyState === WebSocket.CONNECTING; }
-  close() { clearInterval(this.passkeyBeat); clearInterval(this.frameWatch); fileAsk?.finish(null); if (this === drv) { document.getElementById("captureFailure").hidden = true; document.getElementById("sharedInputMode").hidden = true; } this.cdp.close(); }
+  close() { clearInterval(this.passkeyBeat); clearInterval(this.frameWatch); fileAsk?.finish(null); clearAgentNotes(); if (this === drv) { document.getElementById("captureFailure").hidden = true; document.getElementById("sharedInputMode").hidden = true; } this.cdp.close(); }
   // An inactive tab or a newly opened window can stall its screencast.
   // Use target screenshots until it starts painting again.
   watchFrames() {
@@ -1607,6 +1624,8 @@ class CdpDriver {
   }
   // A passkey request held by the page's hook: go on (with or without the vault's passkey).
   passkeyAnswer(id, answer = true) {
+    // A shared browser's hook is the extension's, which knows no "claim" (see PASSKEY_HOOK).
+    if (answer === "claim" && this.shared) return;
     this.cdp.send("Runtime.evaluate", { expression: `globalThis.__bdPasskeyAnswer?.(${JSON.stringify(id)}, ${JSON.stringify(answer)})` });
   }
   // H.264 stream active: no screencast meanwhile; back to it when the stream ends.
@@ -1798,19 +1817,37 @@ class CdpDriver {
       // One answer per dialog: the page is blocked until then, so a repeat is the same one.
       if (this.dialogOpen) return;
       this.dialogOpen = true;
-      h.dialog({ type: p.type, message: p.message, defaultValue: p.defaultPrompt })
-        .then(({ accept, text }) => { this.dialogOpen = false; this.cdp.send("Page.handleJavaScriptDialog", { accept, promptText: text }); });
+      const answer = () => h.dialog({ type: p.type, message: p.message, defaultValue: p.defaultPrompt })
+        .then((a) => { if (!a) return; this.dialogOpen = false; this.cdp.send("Page.handleJavaScriptDialog", { accept: a.accept, promptText: a.text }); });
+      // One the AI agent caused is the agent's (browser_handle_dialog): a note here.
+      agentCaused(this).then((agent) => {
+        if (!this.dialogOpen) return;
+        if (agent) this.dialogNote = agentNote(dialogNoteText(p.type, p.message), answer);
+        else answer();
+      });
     } else if (method === "Page.javascriptDialogClosed") {
+      // Answered (by the agent, or the page went away): the view's note or prompt goes too.
       this.dialogOpen = false;
+      this.dialogNote?.close(); this.dialogNote = null;
+      dismissPageDialog();
     } else if (method === "Inspector.detached" || method === "Target.targetCrashed") {
       h.gone("The page was closed", this);
     }
   }
   // The page opened a file chooser (intercepted, see start): what is picked here goes
-  // into its file input.
+  // into its file input. One the AI agent opened is the agent's (browser_file_upload):
+  // only a note here, unless taken over.
   async fileChooser(p) {
+    if (await agentCaused(this)) {
+      agentNote(p.mode === "selectMultiple" ? "The AI agent's page asks for files" : "The AI agent's page asks for a file",
+        () => this.pickFiles(p, true), { untilAgentActs: true });
+      return;
+    }
+    await this.pickFiles(p);
+  }
+  async pickFiles(p, recent = this.inputRecent()) {
     if (this.shared && p.fileRequest) {
-      await sendFilesToPage({multiple: p.mode === "selectMultiple", accept: p.accept || "", recent: this.inputRecent(), uploadTarget: p.fileRequest},
+      await sendFilesToPage({multiple: p.mode === "selectMultiple", accept: p.accept || "", recent, uploadTarget: p.fileRequest},
         files => this.cdp.call("Page.applyFiles", {target: p.fileRequest, files}));
       return;
     }
@@ -1820,7 +1857,7 @@ class CdpDriver {
       .then((r) => r?.node?.attributes || []).catch(() => []);
     let accept = "";
     for (let i = 0; i + 1 < attrs.length; i += 2) if (attrs[i] === "accept") accept = attrs[i + 1];
-    await sendFilesToPage({ multiple: p.mode === "selectMultiple", accept, recent: this.inputRecent() },
+    await sendFilesToPage({ multiple: p.mode === "selectMultiple", accept, recent },
       (files) => this.cdp.call("DOM.setFileInputFiles", { files, backendNodeId: p.backendNodeId }));
   }
   async ensureFiles() {
@@ -1950,7 +1987,7 @@ const BIDI_KEYS = {
 const BIDI_EVENTS = [
   "browsingContext.navigationStarted", "browsingContext.load", "browsingContext.domContentLoaded",
   "browsingContext.fragmentNavigated", "browsingContext.historyUpdated", "browsingContext.contextDestroyed",
-  "browsingContext.userPromptOpened",
+  "browsingContext.userPromptOpened", "browsingContext.userPromptClosed",
 ];
 
 // Firefox has no screencast: poll JPEG screenshots, faster right after input or changes.
@@ -1965,7 +2002,7 @@ class BidiDriver {
       .then(() => this.rpc("session.new", { capabilities: {} }));
   }
   isOpen() { return this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING; }
-  close() { clearInterval(this.passkeyBeat); fileAsk?.finish(null); try { this.ws.close(); } catch { /* already closed */ } }
+  close() { clearInterval(this.passkeyBeat); fileAsk?.finish(null); clearAgentNotes(); try { this.ws.close(); } catch { /* already closed */ } }
   // A command Firefox never answers (setViewport on a loading Google page did) must
   // not leave the view hanging at "Connecting": give up after 15 s.
   rpc(method, params = {}) {
@@ -2000,8 +2037,18 @@ class BidiDriver {
     if (method === "browsingContext.navigationStarted") h.loading();
     else if (method === "browsingContext.contextDestroyed") h.gone("The tab was closed", this);
     else if (method === "browsingContext.userPromptOpened") {
-      h.dialog({ type: p.type, message: p.message, defaultValue: p.defaultValue })
-        .then(({ accept, text }) => this.send("browsingContext.handleUserPrompt", { context: this.ctx, accept, userText: text }));
+      this.dialogOpen = true;
+      const answer = () => h.dialog({ type: p.type, message: p.message, defaultValue: p.defaultValue })
+        .then((a) => { if (a) this.send("browsingContext.handleUserPrompt", { context: this.ctx, accept: a.accept, userText: a.text }); });
+      agentCaused(this).then((agent) => {
+        if (!this.dialogOpen) return;
+        if (agent) this.dialogNote = agentNote(dialogNoteText(p.type, p.message), answer);
+        else answer();
+      });
+    } else if (method === "browsingContext.userPromptClosed") {
+      this.dialogOpen = false;
+      this.dialogNote?.close(); this.dialogNote = null;
+      dismissPageDialog();
     } else {
       if (p.url) h.navigated(p.url);
       if (method !== "browsingContext.domContentLoaded") { this.measure(); h.loaded(); }
@@ -2025,12 +2072,20 @@ class BidiDriver {
     await this.rpc("session.subscribe", { events: ["input.fileDialogOpened"], contexts: [this.ctx] }).catch(() => {});
   }
   async fileChooser(p) {
+    if (await agentCaused(this)) {
+      agentNote(p.multiple ? "The AI agent's page asks for files" : "The AI agent's page asks for a file",
+        () => this.pickFiles(p, true), { untilAgentActs: true });
+      return;
+    }
+    await this.pickFiles(p);
+  }
+  async pickFiles(p, recent = this.inputRecent()) {
     const el = p.element?.sharedId ? { sharedId: p.element.sharedId } : null;
     if (!el) { toast("The page asks for files, but not through a file input", 4000); return; }
     const accept = await this.rpc("script.callFunction", {
       functionDeclaration: "(e) => e.accept || ''", target: { context: this.ctx }, arguments: [el], awaitPromise: false,
     }).then((r) => (r?.result?.type === "string" ? r.result.value : "")).catch(() => "");
-    await sendFilesToPage({ multiple: !!p.multiple, accept, recent: this.inputRecent() },
+    await sendFilesToPage({ multiple: !!p.multiple, accept, recent },
       (files) => this.rpc("input.setFiles", { context: this.ctx, element: el, files }));
   }
   inputRecent(ms = FILE_PICK_WINDOW) { return performance.now() - (this.lastInput || -1e9) < ms; }
@@ -2328,20 +2383,138 @@ async function fetchTargets() {
 // started here is held: an agent driving the page through its own connection (its
 // own passkey already injected) must not be held up. 15 s: a click may load another
 // page first, which then asks (Google does).
-function passkeyRequested(d, payload) {
+/* ---------------------------------------------------------------- agent or person */
+// An AI agent may be working in the session while someone watches here. What a page
+// asks for (a passkey, files, an answer to a dialog) goes to whoever caused it: the
+// person, if their input here came last and recently; the agent, if it acted since
+// (its last input, navigation or answer, as the node saw it: GET .../agent).
+const PERSON_WINDOW = 15000, AGENT_WINDOW = 5 * 60000;
+async function agentState(rpId = "") {
+  if (sharedBrowserId || !target?.sessionId) return null;
+  const q = rpId ? `?rp_id=${encodeURIComponent(rpId)}` : "";
+  try {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(target.sessionId)}/agent${q}`, { headers: authHeaders() });
+    return res.ok ? await res.json() : null;
+  } catch { return null; }
+}
+// "person", "agent", or null when neither acted lately (the page did it by itself).
+function causedBy(d, st) {
+  const person = performance.now() - (d.lastInput || -1e9);
+  const agent = st?.agent_ms_ago ?? Infinity;
+  if (person < PERSON_WINDOW && person <= agent) return "person";
+  return agent < AGENT_WINDOW ? "agent" : null;
+}
+async function agentCaused(d) {
+  return !d.shared && !sharedBrowserId && causedBy(d, await agentState()) === "agent";
+}
+// What the agent's page asks for, as a note over the picture instead of a prompt:
+// the agent handles it with its tools; "Handle it myself" takes it over.
+// untilAgentActs: the note goes once the agent acts again (it has answered or moved on).
+const agentNotes = new Set();
+function agentNote(text, takeOver, { onClose = () => {}, untilAgentActs = false, maxMs = 330000 } = {}) {
+  const box = $("agentNotes"), el = document.createElement("div"), label = document.createElement("span"), btn = document.createElement("button");
+  el.className = "agent-note";
+  label.textContent = text;
+  label.title = text;
+  btn.type = "button";
+  btn.className = "btn-xs";
+  btn.textContent = "Handle it myself";
+  el.append(label, btn);
+  box.append(el);
+  box.hidden = false;
+  const shown = performance.now();
+  const note = {
+    done: false,
+    close() {
+      if (note.done) return;
+      note.done = true;
+      clearInterval(watch);
+      el.remove();
+      agentNotes.delete(note);
+      box.hidden = !box.childElementCount;
+      onClose();
+    },
+  };
+  const watch = setInterval(async () => {
+    if (performance.now() - shown > maxMs) { note.close(); return; }
+    if (!untilAgentActs) return;
+    const st = await agentState();
+    if (st?.agent_ms_ago != null && st.agent_ms_ago < performance.now() - shown - 500) note.close();
+  }, 2000);
+  btn.onclick = () => { note.close(); takeOver(); };
+  agentNotes.add(note);
+  return note;
+}
+function clearAgentNotes() { for (const note of [...agentNotes]) note.close(); }
+function dialogNoteText(type, message) {
+  const what = type === "alert" ? "says" : type === "beforeunload" ? "asks whether to leave" : "asks";
+  return message ? `The AI agent's page ${what}: ${message}` : `The AI agent's page ${what}`;
+}
+// The page's dialog shown in the view (h.dialog), if any.
+let pageDialog = null;
+// The page's dialog was answered elsewhere (by the agent): its prompt here goes away.
+function dismissPageDialog() {
+  if (!pageDialog) return;
+  pageDialog.dismissed = true;
+  if (pageDialog.shown && $("askDialog").open) $("askDialog").close("cancel");
+}
+
+// Passkey requests the agent's page holds for it (request id → note).
+const agentPasskeys = new Map();
+const cancelledPasskeys = new Set();
+// The agent's own request on a site it is not armed for (yet): held with a note,
+// released to the page's next handler (the agent's hook) once the agent arms for the
+// site (browser_passkey, browser_passkey_create), or answered here if taken over.
+function holdPasskeyForAgent(d, req) {
+  const create = req.kind === "create";
+  let poll = null;
+  const note = agentNote(`The AI agent's page asks to ${create ? "create a passkey" : "sign in with a passkey"} for ${req.rpId}`, () => {
+    d.lastInput = performance.now();
+    d.passkeyAnswer(req.id, "claim");
+    (create ? d.h.passkeyCreate(req) : d.h.passkey(req))
+      .then((answer) => d.passkeyAnswer(req.id, answer), () => d.passkeyAnswer(req.id, false));
+  }, { onClose: () => { clearInterval(poll); agentPasskeys.delete(req.id); } });
+  agentPasskeys.set(req.id, note);
+  poll = setInterval(async () => {
+    const st = await agentState(req.rpId);
+    if (note.done || drv !== d) { note.close(); return; }
+    if (create ? st?.create_armed : st?.passkey_armed) { note.close(); d.passkeyAnswer(req.id, true); }
+  }, 1500);
+}
+
+async function passkeyRequested(d, payload) {
   let req;
   try { req = JSON.parse(payload); } catch { return; }
-  if (req.cancel) { if (passkeyOffer?.req.id === req.id) showPasskeyOffer(null); return; }
+  if (req.cancel) {
+    cancelledPasskeys.add(req.id);
+    agentPasskeys.get(req.id)?.close();
+    if (passkeyOffer?.req.id === req.id) showPasskeyOffer(null);
+    return;
+  }
+  // A session of this node with an agent at work: a request on a site the agent is
+  // armed for is the agent's; one the agent caused waits for it (see above).
+  if (!sharedBrowserId && !d.shared && !req.conditional) {
+    const st = await agentState(req.rpId);
+    if (cancelledPasskeys.delete(req.id)) return;
+    if (req.kind === "create" ? st?.create_armed : st?.passkey_armed) {
+      d.passkeyAnswer(req.id, true);
+      toast(`The AI agent ${req.kind === "create" ? "creates a passkey" : "signs in with its passkey"} for ${req.rpId}`);
+      return;
+    }
+    if (causedBy(d, st) === "agent") { holdPasskeyForAgent(d, req); return; }
+  }
   // A registration: only one the user started here (as for a sign-in), and only in
   // a session of this node (a shared browser's own extension handles its tab).
   if (req.kind === "create") {
     if (sharedBrowserId || !(performance.now() - (d.lastInput || -1e9) < 15000)) { d.passkeyAnswer(req.id, true); return; }
+    d.passkeyAnswer(req.id, "claim");
     d.h.passkeyCreate(req).then((answer) => d.passkeyAnswer(req.id, answer), () => d.passkeyAnswer(req.id, false));
     return;
   }
   // A conditional request waits for the person: the view offers it (no input needed).
   if (req.conditional) { showPasskeyOffer({ d, req }); return; }
   if (!(performance.now() - (d.lastInput || -1e9) < 15000)) { d.passkeyAnswer(req.id, true); return; }
+  d.passkeyAnswer(req.id, "claim");
   d.h.passkey(req).then((answer) => d.passkeyAnswer(req.id, answer), () => d.passkeyAnswer(req.id, false));
 }
 // The page's conditional passkey request, offered as a button over the picture.
@@ -2355,6 +2528,7 @@ $("pkOffer").addEventListener("click", () => {
   const offer = passkeyOffer;
   if (!offer) return;
   showPasskeyOffer(null);
+  offer.d.passkeyAnswer(offer.req.id, "claim");
   offer.d.h.passkey(offer.req).then(
     // Declined: the request stays the page's (offered again on its next one).
     (answer) => offer.d.passkeyAnswer(offer.req.id, answer || true),
@@ -2515,14 +2689,19 @@ const handlers = {
     if (fitLayout && target && target.engine !== "firefox") applyMetrics({ ifDrifted: true });
   },
   dialog: async ({ type, message, defaultValue }) => {
-    // The page's own dialogs, shown as the view's.
+    // The page's own dialogs, shown as the view's. null: answered elsewhere meanwhile
+    // (by the agent: see dismissPageDialog), nothing to send.
+    const mine = pageDialog = {};
+    const ask1 = (o) => ask({ ...o, onShow: () => { mine.shown = true; }, skip: () => mine.dismissed });
+    let answer;
     if (type === "prompt") {
-      const text = await ask({ title: "The page asks", text: message, input: defaultValue || "" });
-      return { accept: text !== null, text: text ?? undefined };
-    }
-    if (type === "alert") { await ask({ title: "The page says", text: message, cancel: false }); return { accept: true }; }
-    if (type === "beforeunload") return { accept: await ask({ title: "Leave this page?", text: "Changes you made may not be saved.", ok: "Leave", danger: true }) };
-    return { accept: await ask({ title: "The page asks", text: message || "Continue?" }) };
+      const text = await ask1({ title: "The page asks", text: message, input: defaultValue || "" });
+      answer = { accept: text !== null, text: text ?? undefined };
+    } else if (type === "alert") { await ask1({ title: "The page says", text: message, cancel: false }); answer = { accept: true }; }
+    else if (type === "beforeunload") answer = { accept: await ask1({ title: "Leave this page?", text: "Changes you made may not be saved.", ok: "Leave", danger: true }) };
+    else answer = { accept: await ask1({ title: "The page asks", text: message || "Continue?" }) };
+    if (pageDialog === mine) pageDialog = null;
+    return mine.dismissed ? null : answer;
   },
   gone: (why, owner) => {
     if (owner) { if (owner === drv) recoverClosedTab(owner); return; }
@@ -3944,7 +4123,9 @@ function ask(options) {
   askQueue = answer.catch(() => {});
   return answer;
 }
-function askNow({ title, text = "", input = null, multiline = false, placeholder = "", ok = "OK", cancel = "Cancel", danger = false }) {
+function askNow({ title, text = "", input = null, multiline = false, placeholder = "", ok = "OK", cancel = "Cancel", danger = false, onShow = null, skip = null }) {
+  // Settled while it waited for an earlier question: not shown at all.
+  if (skip?.()) return Promise.resolve(input !== null ? null : false);
   const dlg = $("askDialog"), field = multiline ? $("askArea") : $("askInput");
   $("askTitle").textContent = title;
   $("askText").textContent = text;
@@ -3962,6 +4143,7 @@ function askNow({ title, text = "", input = null, multiline = false, placeholder
       resolve(input !== null ? (yes ? field.value : null) : yes || cancel === false);
     }, { once: true });
     dlg.showModal();
+    onShow?.();
     if (input !== null) { field.focus(); field.select(); } else $("askOk").focus();
   });
 }
@@ -6631,7 +6813,7 @@ function placeExtPop() {
 document.addEventListener("pointerdown", (e) => { if (extOpen && !e.target.closest(".ext-pop, .ext-btn")) closeExtPop(); });
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && extOpen) closeExtPop(); });
 
-// The passkey prompt: {use, entry} once answered (closing it is "no"), or null
+// The passkey prompt (a sign-in, or with `create` a registration): {use, entry} once answered (closing it is "no"), or null
 // when no extension asks about passkeys.
 async function extAskPasskey(rpId, create = null) {
   await extLoaded;

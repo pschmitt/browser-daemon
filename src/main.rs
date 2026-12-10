@@ -1,3 +1,4 @@
+mod agent_api;
 mod agent_passkeys;
 mod api;
 mod audible;
@@ -92,6 +93,7 @@ use tokio::sync::{Mutex, RwLock};
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
+use crate::agent_api::*;
 use crate::api::*;
 use crate::auth_api::*;
 use crate::bidi::BidiHub;
@@ -1311,6 +1313,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "/api/sessions/{id}/agent-passkey",
             post(api_session_agent_passkey),
         )
+        .route("/api/sessions/{id}/agent", get(api_session_agent))
         .route("/api/pages/{page_id}/auth", post(api_page_auth))
         .route(
             "/api/extension/nodes/{id}/tabs/{tab}/auth",

@@ -311,6 +311,22 @@ impl Watchers {
         state
     }
 
+    /// Whether `session` is armed for sign-ins and for a registration on
+    /// `rp_id` right now: the live view then leaves such a request to the agent.
+    pub fn armed_for(&self, session: Uuid, rp_id: &str) -> (bool, bool) {
+        let armed = self.armed.lock().unwrap();
+        let Some(a) = armed.get(&session) else {
+            return (false, false);
+        };
+        let now = Instant::now();
+        let get = a.until > now && site_allowed(&a.sites, rp_id);
+        let create = a
+            .create
+            .as_ref()
+            .is_some_and(|c| c.until > now && site_allowed(std::slice::from_ref(&c.site), rp_id));
+        (get, create)
+    }
+
     /// Claims the registration for a request of `rp_id`: the arm, when the
     /// session is armed for that site and none runs; `Ok(None)` when it is not
     /// armed for it (the browser's own prompt then).
@@ -809,6 +825,33 @@ mod tests {
             .unwrap()
             .insert(id, entry(vec!["github.com".into()], Instant::now()));
         assert!(w.hooked(id) && w.sites(id).is_empty());
+    }
+
+    #[test]
+    fn the_live_view_learns_what_the_agent_is_armed_for() {
+        let w = Watchers::default();
+        let id = Uuid::new_v4();
+        assert_eq!(w.armed_for(id, "github.com"), (false, false));
+        let later = Instant::now() + Duration::from_secs(60);
+        w.armed.lock().unwrap().insert(
+            id,
+            Armed {
+                sites: vec!["github.com".into()],
+                until: later,
+                create: Some(CreateArm::new(
+                    "e".into(),
+                    "example.org".into(),
+                    later,
+                    false,
+                    true,
+                )),
+                last_create: None,
+                generation: 0,
+            },
+        );
+        assert_eq!(w.armed_for(id, "api.github.com"), (true, false));
+        assert_eq!(w.armed_for(id, "example.org"), (false, true));
+        assert_eq!(w.armed_for(id, "evil.test"), (false, false));
     }
 
     fn armed_for_creation(w: &Watchers, id: Uuid, once: bool, secs: u64) {
