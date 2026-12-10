@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-10
+
 ### Added
 
 * `browser_passkey_create entry=... site=...` registers a passkey
