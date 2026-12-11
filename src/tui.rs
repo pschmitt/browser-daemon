@@ -292,102 +292,86 @@ const SHOT_EVERY: Duration = Duration::from_secs(10);
 /// the window, their replies count as input, and with `window-size latest` the
 /// window jumps to another client's size. tmux knows each client's terminal type,
 /// features and cell size, so the client looking at this pane decides.
-fn image_picker() -> Option<Picker> {
-    if matches!(
+fn images_enabled() -> bool {
+    !matches!(
         std::env::var("BROWSER_DAEMON_TUI_IMAGES").as_deref(),
         Ok("off" | "0" | "no")
-    ) {
-        return None;
+    )
+}
+
+fn image_picker() -> (Option<Picker>, bool) {
+    if !images_enabled() || std::env::var_os("TMUX").is_some() {
+        return (None, false);
     }
-    if std::env::var_os("TMUX").is_some() {
-        return tmux_picker();
+    let kitty = std::env::var("KITTY_WINDOW_ID").is_ok_and(|id| !id.is_empty())
+        || std::env::var("TERM").is_ok_and(|term| term.contains("kitty"));
+    if kitty {
+        let (width, height) = cell_px();
+        #[allow(deprecated)]
+        let mut picker = Picker::from_fontsize(ratatui_image::FontSize::new(width, height));
+        picker.set_protocol_type(ProtocolType::Kitty);
+        return (Some(picker), false);
     }
     let started = Instant::now();
     let picker = Picker::from_query_stdio().ok();
     if started.elapsed() >= Duration::from_millis(900) {
-        // ratatui-image gives up after 1s but leaves its query thread blocked on stdin,
-        // where it swallows keystrokes until it reads a Device Status Report.
+        // Unblock a timed-out query thread waiting for a Device Status Report.
         use std::io::Write as _;
         let mut out = std::io::stdout();
         let _ = out.write_all(b"\x1b[5n").and_then(|()| out.flush());
         std::thread::sleep(Duration::from_millis(200));
     }
-    picker.filter(|p| p.protocol_type() != ProtocolType::Halfblocks)
+    (
+        picker.filter(|p| p.protocol_type() != ProtocolType::Halfblocks),
+        true,
+    )
 }
 
-fn tmux(args: &[&str]) -> Option<String> {
-    std::process::Command::new("tmux")
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+#[derive(Default)]
+struct ReplyFilter {
+    since: Option<Instant>,
 }
 
-/// The tmux client looking at a window: its terminal and cell size.
-#[derive(Debug, PartialEq)]
-struct TmuxViewer {
-    /// `client_termtype`, e.g. `kitty(0.50.0)` (empty when tmux does not know).
-    termtype: String,
-    /// `client_termfeatures`, e.g. `RGB,sixel,sync`.
-    features: String,
-    cell: (u16, u16),
+impl ReplyFilter {
+    fn swallow(&mut self, key: KeyEvent) -> bool {
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if let Some(since) = self.since {
+            if since.elapsed() <= Duration::from_millis(500) {
+                if (alt && key.code == KeyCode::Char('\\')) || key.code == KeyCode::Esc {
+                    self.since = None;
+                }
+                return true;
+            }
+            self.since = None;
+        }
+        // Crossterm exposes a Kitty APC reply as Alt+underscore, payload,
+        // then Alt+backslash. Ordinary typing goes through unchanged.
+        if alt && key.code == KeyCode::Char('_') {
+            self.since = Some(Instant::now());
+            return true;
+        }
+        false
+    }
 }
-
-const TMUX_CLIENT_FORMAT: &str = "#{client_activity}\t#{window_id}\t#{client_cell_width}\t\
-     #{client_cell_height}\t#{client_termtype}\t#{client_termfeatures}";
 
 /// A picker for the tmux client viewing this pane, without querying the terminal.
-fn tmux_picker() -> Option<Picker> {
-    let pane = std::env::var("TMUX_PANE").ok()?;
-    let window = tmux(&["display-message", "-p", "-t", &pane, "#{window_id}"])?;
-    let clients = tmux(&["list-clients", "-F", TMUX_CLIENT_FORMAT])?;
-    let viewer = tmux_viewer(&clients, window.trim())?;
-    let protocol = tmux_protocol(&viewer)?;
-    // from_fontsize turns on tmux passthrough; the protocol is ours.
+fn tmux_picker(viewers: &terminal_graphics::tmux::Viewers) -> Option<Picker> {
+    let viewer = viewers.active()?;
+    let protocol = tmux_protocol(viewer, viewers.sixel)?;
+    let (width, height) = viewer.cell.unwrap_or((8, 16));
     #[allow(deprecated)]
-    let mut picker =
-        Picker::from_fontsize(ratatui_image::FontSize::new(viewer.cell.0, viewer.cell.1));
+    let mut picker = Picker::from_fontsize(ratatui_image::FontSize::new(width, height));
     picker.set_protocol_type(protocol);
     Some(picker)
 }
 
-/// The most recently active client viewing `window`, from `list-clients` output in
-/// TMUX_CLIENT_FORMAT.
-fn tmux_viewer(clients: &str, window: &str) -> Option<TmuxViewer> {
-    clients
-        .lines()
-        .filter_map(|line| {
-            let fields: Vec<&str> = line.split('\t').collect();
-            let [activity, window_id, width, height, termtype, features] = fields[..] else {
-                return None;
-            };
-            let (width, height): (u16, u16) = (width.parse().ok()?, height.parse().ok()?);
-            (window_id == window && width > 0 && height > 0).then(|| {
-                (
-                    activity.parse::<u64>().unwrap_or(0),
-                    TmuxViewer {
-                        termtype: termtype.to_owned(),
-                        features: features.to_owned(),
-                        cell: (width, height),
-                    },
-                )
-            })
-        })
-        .max_by_key(|(activity, _)| *activity)
-        .map(|(_, viewer)| viewer)
-}
-
-/// The image protocol of a tmux client's terminal; None: no images.
-fn tmux_protocol(viewer: &TmuxViewer) -> Option<ProtocolType> {
-    let termtype = viewer.termtype.to_lowercase();
-    if termtype.starts_with("kitty") || termtype.starts_with("ghostty") {
+fn tmux_protocol(viewer: &terminal_graphics::tmux::Client, sixel: bool) -> Option<ProtocolType> {
+    let termtype = viewer.version.to_ascii_lowercase();
+    if viewer.kitty_or_termuxpp() || termtype.starts_with("ghostty") {
         Some(ProtocolType::Kitty)
     } else if termtype.starts_with("wezterm") || termtype.starts_with("iterm2") {
         Some(ProtocolType::Iterm2)
-    } else if viewer.features.split(',').any(|f| f == "sixel") {
+    } else if sixel && viewer.has_feature("sixel") {
         Some(ProtocolType::Sixel)
     } else {
         None
@@ -553,14 +537,16 @@ struct App {
     refreshing: bool,
     /// Draws images on this terminal (None: it cannot, or it is switched off).
     picker: Option<Picker>,
+    viewer_ids: Vec<String>,
+    image_generation: u64,
     /// A downloaded recording to play in this terminal next (see `play_here`).
     play_here: Option<tempfile::NamedTempFile>,
     /// The screenshots fetched so far, by session id.
-    shots: HashMap<String, StatefulProtocol>,
+    shots: HashMap<String, picture::Picture>,
     /// When a session's screenshot was last asked for.
     shot_asked: HashMap<String, Instant>,
     /// The profiles' pictures, and which were asked for already.
-    icons: HashMap<String, StatefulProtocol>,
+    icons: HashMap<String, picture::Picture>,
     icon_asked: std::collections::HashSet<String>,
     /// Where the last frame put the tab titles (columns), the table, the popup.
     tab_spans: Vec<(u16, u16)>,
@@ -719,13 +705,13 @@ impl App {
             }
             Msg::Live(live) => self.live = live,
             Msg::Shot(id, shot) => {
-                if let (Some(img), Some(picker)) = (shot, self.picker.as_ref()) {
-                    self.shots.insert(id, picker.new_resize_protocol(img));
+                if let Some(img) = shot {
+                    self.shots.insert(id, picture::Picture::new(img));
                 }
             }
             Msg::Icon(key, icon) => {
-                if let (Some(img), Some(picker)) = (icon, self.picker.as_ref()) {
-                    self.icons.insert(key, picker.new_resize_protocol(img));
+                if let Some(img) = icon {
+                    self.icons.insert(key, picture::Picture::new(img));
                 }
             }
             Msg::Overview(res) => {
@@ -2970,11 +2956,7 @@ fn draw_row_icons(f: &mut Frame, app: &mut App, body: Rect, state: usize, keys: 
                 width: 2,
                 height: 1,
             };
-            f.render_stateful_widget(
-                StatefulImage::default().resize(Resize::Fit(None)),
-                area,
-                icon,
-            );
+            icon.draw(f, area, app.picker.as_ref(), app.image_generation);
         }
     }
 }
@@ -3263,6 +3245,7 @@ fn header(cells: &[&str]) -> Row<'static> {
 }
 
 mod draw;
+mod picture;
 use draw::draw;
 
 /// What to authenticate with: the cluster secret from `file` (an explicit file
@@ -3345,6 +3328,8 @@ pub async fn run(args: crate::ctl::Endpoint) -> Result<(), Box<dyn std::error::E
         pending: 0,
         refreshing: false,
         picker: None,
+        viewer_ids: Vec::new(),
+        image_generation: 0,
         play_here: None,
         shots: HashMap::new(),
         shot_asked: HashMap::new(),
@@ -3384,19 +3369,21 @@ pub async fn run(args: crate::ctl::Endpoint) -> Result<(), Box<dyn std::error::E
 
     let mut terminal = ratatui::init();
     // After raw mode is on: the terminal answers the query on stdin.
-    app.picker = image_picker();
-    // Late answers to the query would arrive as key presses (an `i` opens the details).
-    let settle = Instant::now();
-    while settle.elapsed() < Duration::from_millis(400)
-        && event::poll(Duration::from_millis(120)).unwrap_or(false)
-    {
-        let _ = event::read();
+    let tmux_images = images_enabled() && std::env::var_os("TMUX").is_some();
+    let (picker, queried) = image_picker();
+    app.picker = picker;
+    if tmux_images {
+        refresh_tmux_images(&mut app);
     }
     let mouse = mouse_wanted();
     if mouse {
         let _ = ratatui::crossterm::execute!(std::io::stdout(), EnableMouseCapture);
     }
-    let result = event_loop(&mut terminal, &mut app, &mut rx);
+    let result = event_loop(&mut terminal, &mut app, &mut rx, tmux_images, queried);
+    app.shots.clear();
+    app.icons.clear();
+    let result =
+        result.and(terminal_graphics::raster::flush(terminal.backend_mut()).map_err(Into::into));
     if mouse {
         let _ = ratatui::crossterm::execute!(std::io::stdout(), DisableMouseCapture);
     }
@@ -3492,12 +3479,57 @@ fn play_here(terminal: &mut DefaultTerminal, app: &mut App, file: &tempfile::Nam
     }
 }
 
+fn refresh_tmux_images(app: &mut App) -> bool {
+    let Some(viewers) = terminal_graphics::tmux::query() else {
+        return false;
+    };
+    let ids: Vec<_> = viewers
+        .clients
+        .iter()
+        .map(|viewer| viewer.id.clone())
+        .collect();
+    if app.viewer_ids != ids {
+        app.viewer_ids = ids;
+        app.image_generation = app.image_generation.wrapping_add(1);
+    }
+    let picker = tmux_picker(&viewers);
+    let previous = app.picker.as_ref().map(Picker::protocol_type);
+    let next = picker.as_ref().map(Picker::protocol_type);
+    let kitty = next == Some(ProtocolType::Kitty);
+    let dimensions = |picker: &Picker| {
+        let cell = picker.font_size();
+        (cell.width, cell.height)
+    };
+    let previous_cell = app.picker.as_ref().map(dimensions);
+    let next_cell = picker.as_ref().map(dimensions);
+    let changed = previous != next || (!kitty && previous_cell != next_cell);
+    if changed {
+        for picture in app.shots.values_mut().chain(app.icons.values_mut()) {
+            picture.invalidate_protocol(kitty);
+        }
+    }
+    if changed || !kitty {
+        app.picker = picker;
+    }
+    changed
+}
+
 fn event_loop(
     terminal: &mut DefaultTerminal,
     app: &mut App,
     rx: &mut tokio::sync::mpsc::UnboundedReceiver<Msg>,
+    tmux_images: bool,
+    queried: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let mut replies = ReplyFilter::default();
+    let mut next_viewer_check = Instant::now() + Duration::from_secs(2);
     loop {
+        if tmux_images && Instant::now() >= next_viewer_check {
+            next_viewer_check = Instant::now() + Duration::from_secs(2);
+            if refresh_tmux_images(app) {
+                terminal.clear()?;
+            }
+        }
         while let Ok(msg) = rx.try_recv() {
             app.handle(msg);
         }
@@ -3509,10 +3541,17 @@ fn event_loop(
         app.fetch_shot();
         app.fetch_icons();
         terminal.draw(|f| draw(f, app))?;
+        terminal_graphics::raster::flush(terminal.backend_mut())?;
         if event::poll(Duration::from_millis(100))? {
             match event::read()? {
+                Event::Key(k) if queried && replies.swallow(k) => {}
                 Event::Key(k) if k.kind == KeyEventKind::Press && !app.key(k) => return Ok(()),
                 Event::Mouse(m) => app.mouse(m),
+                Event::Resize(..) => {
+                    terminal.autoresize()?;
+                    terminal.clear()?;
+                    next_viewer_check = Instant::now();
+                }
                 _ => {}
             }
         } else if !app.live && app.last_refresh.is_none_or(|t| t.elapsed() >= REFRESH) {
@@ -3722,40 +3761,37 @@ mod tmux_image_tests {
     use super::*;
 
     #[test]
-    fn tmux_viewer_is_the_latest_client_on_the_window() {
-        let clients = "100\t@1\t12\t24\tkitty(0.50.0)\tRGB,sync\n\
-                       200\t@1\t15\t30\t\tRGB,sixel,sync\n\
-                       300\t@2\t9\t18\tkitty(0.50.0)\tRGB\n";
-        let viewer = tmux_viewer(clients, "@1").unwrap();
-        assert_eq!(viewer.cell, (15, 30));
-        assert_eq!(tmux_protocol(&viewer), Some(ProtocolType::Sixel));
-        assert!(tmux_viewer(clients, "@9").is_none());
-    }
-
-    #[test]
     fn tmux_protocol_follows_the_client_terminal() {
-        let viewer = |termtype: &str, features: &str| TmuxViewer {
-            termtype: termtype.into(),
+        let viewer = |termtype: &str, features: &str| terminal_graphics::tmux::Client {
+            id: String::new(),
+            activity: 0,
+            term: String::new(),
+            version: termtype.into(),
             features: features.into(),
-            cell: (10, 20),
+            cell: Some((10, 20)),
         };
         assert_eq!(
-            tmux_protocol(&viewer("kitty(0.50.0)", "RGB")),
+            tmux_protocol(&viewer("kitty(0.50.0)", "RGB"), true),
             Some(ProtocolType::Kitty)
         );
         assert_eq!(
-            tmux_protocol(&viewer("ghostty 1.2", "")),
+            tmux_protocol(&viewer("ghostty 1.2", ""), true),
             Some(ProtocolType::Kitty)
         );
         assert_eq!(
-            tmux_protocol(&viewer("WezTerm 2024", "")),
+            tmux_protocol(&viewer("WezTerm 2024", ""), true),
             Some(ProtocolType::Iterm2)
         );
         assert_eq!(
-            tmux_protocol(&viewer("", "RGB,sixel")),
+            tmux_protocol(&viewer("", "RGB,sixel"), true),
             Some(ProtocolType::Sixel)
         );
-        assert_eq!(tmux_protocol(&viewer("", "RGB,sync")), None);
+        assert_eq!(tmux_protocol(&viewer("", "RGB,sync"), true), None);
+        assert_eq!(tmux_protocol(&viewer("", "sixel"), false), None);
+        assert_eq!(
+            tmux_protocol(&viewer("TermuxPP(1.0)", "RGB"), true),
+            Some(ProtocolType::Kitty)
+        );
     }
 }
 

@@ -534,11 +534,7 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
                 height: SHOT_ROWS.min(f.area().height.saturating_sub(6) as usize / 2) as u16,
             };
             match app.shots.get_mut(id) {
-                Some(shot) => f.render_stateful_widget(
-                    StatefulImage::default().resize(Resize::Fit(None)),
-                    area,
-                    shot,
-                ),
+                Some(shot) => shot.draw(f, area, app.picker.as_ref(), app.image_generation),
                 None if app.picker.is_some() => {
                     f.render_widget(Paragraph::new("Taking a screenshot…").dim(), area)
                 }
@@ -776,11 +772,7 @@ fn draw_session(f: &mut Frame, app: &mut App, ov: &MeshOverview, s: &MeshSession
 
     if let Some(area) = shot {
         match app.shots.get_mut(&ss.id.to_string()) {
-            Some(shot) => f.render_stateful_widget(
-                StatefulImage::default().resize(Resize::Fit(None)),
-                area,
-                shot,
-            ),
+            Some(shot) => shot.draw(f, area, app.picker.as_ref(), app.image_generation),
             None => f.render_widget(Paragraph::new("Taking a screenshot…").dim(), area),
         }
     }
