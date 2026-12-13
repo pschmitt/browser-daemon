@@ -36,7 +36,7 @@ The issuer must be https (http only on loopback) and needs a cluster secret on t
 - the same for every `allowedHosts` name browsers use, with the scheme and port they use, for example `https://browser-13.example.org/auth/oidc/callback`;
 - for local use `http://localhost:3001/auth/oidc/callback` (loopback names are accepted on the bind port).
 
-A host without its URI registered fails at the provider with a redirect URI mismatch. Keep `X-Forwarded-Proto` and `Host` intact in the reverse proxy.
+A host without its URI registered fails at the provider with a redirect URI mismatch. **Behind a reverse proxy that rewrites `Host`.** When the public proxy forwards to the node under the node's own (mesh) name, the browser's name arrives in `X-Forwarded-Host`. The daemon uses the first value of that header for the redirect URI when the node answers to it (the public URL's host or an `allowedHosts` entry, so add the public names there), and otherwise ignores it and uses `Host`: a forwarded host the node does not know is never trusted. The scheme follows `X-Forwarded-Proto` as above. Login, callback and logout compute the redirect URI the same way from the same headers, so the callback matches what login sent. Have the proxy send both `X-Forwarded-Host` (the name the browser used) and `X-Forwarded-Proto`, and register the redirect URIs of the public names, not the mesh names.
 
 ### Kanidm example
 

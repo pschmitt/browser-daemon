@@ -156,8 +156,10 @@ impl Oidc {
         redirect(StatusCode::SEE_OTHER, &target, [])
     }
 
+    /// The redirect URI for a request: login, callback and logout all use this,
+    /// so the callback matches what login sent.
     fn uri_for(&self, headers: &HeaderMap) -> Option<String> {
-        let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+        let host = request_host(self.auth.hosts(), headers);
         redirect_uri(
             &self.public_url,
             self.auth.hosts(),
@@ -540,6 +542,20 @@ pub fn sanitize_return(path: &str) -> String {
     }
 }
 
+/// The host the browser used: the first `X-Forwarded-Host` value when the node
+/// answers to it (`HostPolicy`), else the `Host` header. A proxy in front often
+/// rewrites `Host` to the node's own name; a forwarded host the policy rejects is
+/// ignored, never trusted.
+pub fn request_host<'a>(hosts: &HostPolicy, headers: &'a HeaderMap) -> Option<&'a str> {
+    let forwarded = headers
+        .get("x-forwarded-host")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(str::trim)
+        .filter(|h| hosts.allows(Some(h)));
+    forwarded.or_else(|| headers.get(header::HOST).and_then(|v| v.to_str().ok()))
+}
+
 /// The redirect URI to register and use for a request that came in on `host`:
 /// `None` unless the node answers to that `Host`. The scheme is `https` behind
 /// a proxy that says so, the public URL's for its own host, `http` otherwise.
@@ -683,6 +699,48 @@ mod tests {
         assert_eq!(uri(Some("localhost:9999"), false), None);
         assert_eq!(uri(Some("bd.example.com/x"), false), None);
         assert_eq!(uri(None, true), None);
+    }
+
+    #[test]
+    fn a_forwarded_host_is_used_only_when_allowed() {
+        let h = hosts();
+        let headers = |pairs: &[(&str, &str)]| {
+            let mut m = HeaderMap::new();
+            for (k, v) in pairs {
+                m.append(
+                    axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                    HeaderValue::from_str(v).unwrap(),
+                );
+            }
+            m
+        };
+        // The proxy rewrote Host to a mesh name; the browser's name is allowed: used.
+        let m = headers(&[
+            ("host", "localhost:3001"),
+            ("x-forwarded-host", "bd.example.com"),
+        ]);
+        assert_eq!(request_host(&h, &m), Some("bd.example.com"));
+        // Only the first value counts.
+        let m = headers(&[
+            ("host", "localhost:3001"),
+            ("x-forwarded-host", "alt.example.com, evil.example.com"),
+        ]);
+        assert_eq!(request_host(&h, &m), Some("alt.example.com"));
+        // Not allowed: ignored, Host stays.
+        let m = headers(&[
+            ("host", "bd.example.com"),
+            ("x-forwarded-host", "evil.example.com"),
+        ]);
+        assert_eq!(request_host(&h, &m), Some("bd.example.com"));
+        let m = headers(&[
+            ("host", "bd.example.com"),
+            ("x-forwarded-host", "evil.example.com, bd.example.com"),
+        ]);
+        assert_eq!(request_host(&h, &m), Some("bd.example.com"));
+        // Absent: Host.
+        let m = headers(&[("host", "alt.example.com")]);
+        assert_eq!(request_host(&h, &m), Some("alt.example.com"));
+        assert_eq!(request_host(&h, &HeaderMap::new()), None);
     }
 
     #[test]
@@ -1333,6 +1391,78 @@ mod flow {
         let r = h.get("evil.example.com", LOGIN_PATH, None).await;
         assert_eq!(r.status, StatusCode::FORBIDDEN);
         assert!(r.headers.get(header::LOCATION).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_proxy_that_rewrites_host_still_gets_the_public_redirect_uri() {
+        let h = harness(Alg::Es256, &["admins"]).await;
+        // Host is rewritten to a name the node answers to (loopback here),
+        // the browser's name arrives in X-Forwarded-Host.
+        let mesh = "localhost:3001".to_string();
+        let res = h
+            .http
+            .get(format!("{}{LOGIN_PATH}", h.app))
+            .header(header::HOST, &mesh)
+            .header("x-forwarded-host", PUBLIC_HOST)
+            .header("x-forwarded-proto", "https")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        let binding = res.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let location = res.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .to_string();
+        let q: HashMap<_, _> = url::Url::parse(&location)
+            .unwrap()
+            .query_pairs()
+            .into_owned()
+            .collect();
+        assert_eq!(
+            q["redirect_uri"],
+            format!("https://{PUBLIC_HOST}{CALLBACK_PATH}")
+        );
+        // The callback computes the same URI from the same headers.
+        let (code, state) = h.fake.approve(&location, Mode::ok());
+        let res = h
+            .http
+            .get(format!(
+                "{}{CALLBACK_PATH}?code={code}&state={state}",
+                h.app
+            ))
+            .header(header::HOST, &mesh)
+            .header("x-forwarded-host", PUBLIC_HOST)
+            .header("x-forwarded-proto", "https")
+            .header(header::COOKIE, binding)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        // A forwarded host the node rejects is ignored: Host decides.
+        let res = h
+            .http
+            .get(format!("{}{LOGIN_PATH}", h.app))
+            .header(header::HOST, PUBLIC_HOST)
+            .header("x-forwarded-host", "evil.example.com")
+            .send()
+            .await
+            .unwrap();
+        let q: HashMap<_, _> = url::Url::parse(res.headers()[header::LOCATION].to_str().unwrap())
+            .unwrap()
+            .query_pairs()
+            .into_owned()
+            .collect();
+        assert_eq!(
+            q["redirect_uri"],
+            format!("https://{PUBLIC_HOST}{CALLBACK_PATH}")
+        );
     }
 
     #[tokio::test]

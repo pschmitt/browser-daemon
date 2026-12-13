@@ -12,7 +12,8 @@
   after it, so no SSO gate is needed in front. Routes `/auth/oidc/login`,
   `/callback` and `/logout`; see
   [Access control](docs/access-control.md#openid-connect-sign-in). Without it
-  nothing changes.
+  nothing changes. Behind a proxy that rewrites `Host`, the OIDC redirect URI
+  follows the first `X-Forwarded-Host` value when the node answers to it.
 
 ## [0.24.0] - 2026-12-10
 
