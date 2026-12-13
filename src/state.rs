@@ -249,6 +249,8 @@ pub struct AppState {
     pub cluster_secret: Option<String>,
     /// Who may talk to the daemon (see auth.rs).
     pub auth: Arc<auth::Auth>,
+    /// OpenID Connect sign-in for the pages that hand out the cookie (when configured).
+    pub oidc: Option<Arc<crate::oidc::Oidc>>,
     pub recorder_config: Arc<RecorderConfig>,
     pub active_recordings: Arc<RwLock<HashMap<Uuid, SessionRecorderHandle>>>,
     pub idle_timeout_secs: u64,

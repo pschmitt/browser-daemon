@@ -108,7 +108,7 @@ live view.
 | [Recordings](docs/recordings.md) | Sound, merging, favorites |
 | [Profiles](docs/profiles.md) | What a profile keeps, transfers, proxies, notes |
 | [Public links](docs/sharing.md) | Sharing sessions and recordings |
-| [Access control](docs/access-control.md) | Cluster secret, tokens, Host and Origin checks |
+| [Access control](docs/access-control.md) | Cluster secret, tokens, Host and Origin checks, OpenID Connect sign-in |
 | [CLI](docs/cli.md) | Commands and `browser-daemon run` |
 | [Terminal UI](docs/tui.md) | `browser-daemon tui` |
 | [Local tab API](docs/local-api.md) | Your own browsers' tabs for local scripts, with tokens: `browser-daemon tabs` |

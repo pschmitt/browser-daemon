@@ -33,6 +33,7 @@ mod mcp;
 mod mesh;
 mod names;
 mod notes;
+mod oidc;
 mod overview;
 mod page_input;
 mod pages;
@@ -312,6 +313,31 @@ pub struct Args {
     /// loopback's (repeat for several); other hosts get 403.
     #[arg(long = "allowed-host")]
     pub allowed_hosts: Vec<String>,
+
+    /// Issuer of the OpenID Connect provider that signs people in to the dashboard
+    /// and the live view (discovery at `<ISSUER>/.well-known/openid-configuration`).
+    /// Needs a cluster secret, `--oidc-client-id` and `--oidc-client-secret-file`;
+    /// without it the pages stay as before (a gate in front, if any).
+    #[arg(long, env = "BROWSER_DAEMON_OIDC_ISSUER_URL", requires_all = ["oidc_client_id", "oidc_client_secret_file"])]
+    pub oidc_issuer_url: Option<String>,
+
+    /// Client id registered at the OIDC provider.
+    #[arg(long, env = "BROWSER_DAEMON_OIDC_CLIENT_ID")]
+    pub oidc_client_id: Option<String>,
+
+    /// File with the OIDC client secret (never an argument or a variable).
+    #[arg(long, env = "BROWSER_DAEMON_OIDC_CLIENT_SECRET_FILE")]
+    pub oidc_client_secret_file: Option<PathBuf>,
+
+    /// A group (short name or SPN) of which a user must be a member (repeat for
+    /// several; comma-separated in the environment). Any user the provider signs in
+    /// when none is given.
+    #[arg(
+        long = "oidc-allowed-group",
+        env = "BROWSER_DAEMON_OIDC_ALLOWED_GROUPS",
+        value_delimiter = ','
+    )]
+    pub oidc_allowed_groups: Vec<String>,
 
     /// Exact origins extensions may use to connect to this daemon cluster.
     #[arg(long = "extension-origin")]
@@ -935,6 +961,48 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
     let auth = Arc::new(auth::Auth::new(cluster_secret.clone(), hosts));
+    let oidc = match (
+        args.oidc_issuer_url.clone(),
+        args.oidc_client_id.clone(),
+        args.oidc_client_secret_file.clone(),
+    ) {
+        (Some(issuer_url), Some(client_id), Some(secret_file)) => {
+            let client_secret = match fs::read_to_string(&secret_file).await {
+                Ok(s) => s.trim().to_string(),
+                Err(e) => {
+                    eprintln!(
+                        "Failed to read OIDC client secret file {}: {}",
+                        secret_file.display(),
+                        e
+                    );
+                    std::process::exit(1);
+                }
+            };
+            let cfg = oidc::OidcConfig {
+                issuer_url,
+                client_id,
+                client_secret,
+                allowed_groups: args.oidc_allowed_groups.clone(),
+            };
+            match oidc::Oidc::new(cfg, auth.clone(), public_url.clone()) {
+                Ok(o) => {
+                    info!(issuer = %args.oidc_issuer_url.as_deref().unwrap_or_default(), "OIDC sign-in enabled");
+                    Some(Arc::new(o))
+                }
+                Err(e) => {
+                    eprintln!("OIDC: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        (None, None, None) => None,
+        _ => {
+            eprintln!(
+                "OIDC: --oidc-issuer-url, --oidc-client-id and --oidc-client-secret-file go together"
+            );
+            std::process::exit(1);
+        }
+    };
     let extensions = Arc::new(extension::Broker::load(
         &config.state_dir().join("browser-keys.json"),
         (args.browser_forget_after_hours > 0)
@@ -981,6 +1049,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         peers: Arc::new(RwLock::new(peer_map)),
         start_time: Instant::now(),
         auth,
+        oidc: oidc.clone(),
         cluster_secret,
         recorder_config,
         active_recordings,
@@ -1491,6 +1560,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/peers/{peer}", delete(api_remove_peer))
         // Everything else for a peer is forwarded to it (see `peer_target`).
         .route("/api/peers/{peer}/{*rest}", any(api_peer_forward))
+        .merge(oidc.as_ref().map_or_else(Router::new, |o| o.router()))
         .with_state(state.clone())
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),

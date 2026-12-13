@@ -282,6 +282,56 @@ in
       '';
     };
 
+    oidc = {
+      enable = lib.mkEnableOption ''
+        OpenID Connect sign-in. The dashboard (`/`) and the live view (`/handoff/`)
+        send a browser without a valid sign-in cookie to the provider and hand out
+        the cookie after a verified login, so no SSO gate is needed in front. Needs
+        a cluster secret. Register the redirect URI
+        `<scheme>://<host>/auth/oidc/callback` for every host the daemon is reached by
+        (see docs/access-control.md)
+      '';
+
+      issuerUrl = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "https://id.example.com/oauth2/openid/browser-daemon";
+        description = ''
+          Issuer of the provider; discovery is read from
+          `<issuerUrl>/.well-known/openid-configuration`. Must be https.
+        '';
+      };
+
+      clientId = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "browser-daemon";
+        description = "Client id registered at the provider (a confidential client).";
+      };
+
+      clientSecretFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "/run/secrets/browser-daemon/oidc-client-secret";
+        description = ''
+          Absolute path of a file with the client secret. Give a string, not a Nix
+          path literal. systemd passes it to the service as a credential, so `user`
+          need not be able to read it.
+        '';
+      };
+
+      allowedGroups = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        example = [ "browser-daemon-users" ];
+        description = ''
+          Groups of which a user must be in at least one, short names or SPNs
+          (`admins` and `admins@id.example.com` are the same group). Adds the
+          `groups_name` scope. Any user the provider signs in when empty.
+        '';
+      };
+    };
+
     clusterSecretFile = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
@@ -724,6 +774,19 @@ in
           message = "services.browser-daemon.run needs a cluster secret (clusterSecretFile): runs execute code on the node.";
         }
         {
+          assertion =
+            cfg.oidc.enable
+            -> (
+              cfg.oidc.issuerUrl != null
+              && cfg.oidc.clientId != null
+              && cfg.oidc.clientSecretFile != null
+              && lib.hasPrefix "/" cfg.oidc.clientSecretFile
+              && !(lib.hasPrefix "${builtins.storeDir}/" cfg.oidc.clientSecretFile)
+              && (cfg.clusterSecret != null || cfg.clusterSecretFile != null)
+            );
+          message = "services.browser-daemon.oidc needs issuerUrl, clientId, a clientSecretFile (absolute, outside the Nix store) and a cluster secret.";
+        }
+        {
           assertion = cfg.video.enable -> cfg.displayMode == "per-session";
           message = "services.browser-daemon.video needs displayMode = \"per-session\" (each session's screen is captured on its own).";
         }
@@ -985,6 +1048,20 @@ in
                 "--cluster-secret"
                 cfg.clusterSecret
               ]
+              ++ lib.optionals cfg.oidc.enable (
+                [
+                  "--oidc-issuer-url"
+                  cfg.oidc.issuerUrl
+                  "--oidc-client-id"
+                  cfg.oidc.clientId
+                  "--oidc-client-secret-file"
+                  "%d/oidc-client-secret"
+                ]
+                ++ lib.concatMap (g: [
+                  "--oidc-allowed-group"
+                  g
+                ]) cfg.oidc.allowedGroups
+              )
               ++ lib.optionals (cfg.firefoxPackage != null) [
                 "--firefox"
                 (lib.getExe cfg.firefoxPackage)
@@ -1000,6 +1077,7 @@ in
                 (toString cfg.sessionMemoryMaxMB)
               ]
             );
+            LoadCredential = lib.optional cfg.oidc.enable "oidc-client-secret:${cfg.oidc.clientSecretFile}";
             Restart = "always";
             RestartSec = 2;
             KillMode = lib.mkIf cfg.keepSessionsOnRestart "process";

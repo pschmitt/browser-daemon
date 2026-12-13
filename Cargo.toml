@@ -39,6 +39,11 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png"]
 flate2 = "1"
 tar = "0.4"
 ratatui-image = { version = "12.0.0", default-features = false, features = ["crossterm"] }
+openidconnect = { version = "4", default-features = false, features = ["reqwest", "rustls-tls"] }
+
+[dev-dependencies]
+p256 = { version = "0.13", features = ["ecdsa"] }
+rsa = { version = "0.9", features = ["sha2"] }
 
 [profile.release]
 lto = "thin"

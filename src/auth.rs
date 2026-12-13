@@ -5,6 +5,8 @@
 //! must be the node itself (cross-site WebSocket hijacking), and the request
 //! must carry the cluster secret or a token derived from it. The routes that
 //! hand out the cookie (`/`, `/handoff/`) and the static assets stay public.
+//! With OIDC configured (`oidc.rs`) those two pages first send a browser
+//! without a valid cookie through the provider's sign-in.
 //!
 //! A token is `<expiry>.<HMAC-SHA256 of the expiry>`, keyed from the cluster
 //! secret, so it survives restarts and is the same on every node of the mesh.
@@ -190,6 +192,15 @@ impl Auth {
         ))
     }
 
+    /// The `Set-Cookie` value that logs a browser out again (the token itself
+    /// stays valid until it expires: it is stateless).
+    pub fn clear_cookie(secure: bool) -> String {
+        format!(
+            "{COOKIE}=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict{}",
+            if secure { "; Secure" } else { "" }
+        )
+    }
+
     /// Every check for one request: the credential it proved, or why it is refused.
     pub fn decide(&self, req: &RequestInfo<'_>, now: u64) -> Result<Credential, Refusal> {
         if req.path != "/health" && !self.hosts.allows(req.host) {
@@ -337,6 +348,9 @@ pub fn is_public(method: &Method, path: &str) -> bool {
             | "/download-worker.js"
             | "/api/extension/config"
             | "/handoff/extensions"
+            | "/auth/oidc/login"
+            | "/auth/oidc/callback"
+            | "/auth/oidc/logout"
     ) || path.starts_with("/assets/")
         || is_share(path)
 }
@@ -862,6 +876,15 @@ mod tests {
 
     #[test]
     fn public_routes_need_none() {
+        // The sign-in routes are reachable without a cookie (they 404 without OIDC).
+        for p in [
+            "/auth/oidc/login",
+            "/auth/oidc/callback",
+            "/auth/oidc/logout",
+        ] {
+            assert!(is_public(&Method::GET, p), "{p}");
+            assert!(!is_public(&Method::POST, p), "{p}");
+        }
         let a = auth(Some("s3cret"));
         for path in [
             "/",

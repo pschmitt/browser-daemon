@@ -81,6 +81,7 @@ The flake's own package is the module's default, so no overlay is needed. More o
 | `memoryMax`, `memoryHigh`, `cpuQuota` | systemd limits of the service |
 | `keepSessionsOnRestart` | leave the browsers running when the service restarts (the next daemon adopts them) |
 | `allowedHosts` | `Host` header values accepted besides `publicUrl` and loopback (`--allowed-host`) |
+| `oidc.enable`, `oidc.issuerUrl`, `oidc.clientId`, `oidc.clientSecretFile`, `oidc.allowedGroups` | the daemon signs people in with [OpenID Connect](access-control.md#openid-connect-sign-in) before it hands out the cookie, instead of a gate in front |
 | `shareUrl` | base URL of public share links (`--share-url`); its reverse proxy serves `/share/` without a login |
 | `secretAgent.enable` | serve a user's rbw vault to the live views (see [Secret agent](#secret-agent)); off by default |
 | `liveViewExtensions` | [live-view extensions](extensions.md) to load (`--extension-dir`): directories or packages with a `manifest.json`; defaults to rbw's vault (`packages.rbw-extension`) |

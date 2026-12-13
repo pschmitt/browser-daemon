@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+### Added
+
+* Native OpenID Connect sign-in (`services.browser-daemon.oidc.*`, `--oidc-issuer-url`,
+  `--oidc-client-id`, `--oidc-client-secret-file`, `--oidc-allowed-group`): the
+  dashboard and the live view send a browser without a sign-in to the provider
+  (authorization code with PKCE, `state` and `nonce`, ID token verified against
+  the provider's keys, optional group check) and hand out the `bd_auth` cookie
+  after it, so no SSO gate is needed in front. Routes `/auth/oidc/login`,
+  `/callback` and `/logout`; see
+  [Access control](docs/access-control.md#openid-connect-sign-in). Without it
+  nothing changes.
+
 ## [0.24.0] - 2026-12-10
 
 ### Added

@@ -216,7 +216,19 @@ pub(crate) async fn common_css() -> impl IntoResponse {
 }
 
 /// A page that logs the browser in: the cookie comes with it, never the secret.
-pub(crate) fn login_page(state: &AppState, headers: &HeaderMap, html: &'static str) -> Response {
+pub(crate) fn login_page(
+    state: &AppState,
+    headers: &HeaderMap,
+    uri: &axum::http::Uri,
+    html: &'static str,
+) -> Response {
+    // With OIDC, only a browser that proves a sign-in (or the secret) gets the cookie.
+    if let Some(oidc) = &state.oidc {
+        if state.auth.credential(headers, None, auth::now()).is_none() {
+            let back = uri.path_and_query().map_or("/", |p| p.as_str());
+            return oidc.login_redirect(back);
+        }
+    }
     let mut res = (
         [
             (
@@ -228,14 +240,7 @@ pub(crate) fn login_page(state: &AppState, headers: &HeaderMap, html: &'static s
         Html(html),
     )
         .into_response();
-    let secure = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| {
-            v.split(',')
-                .next()
-                .is_some_and(|p| p.trim().eq_ignore_ascii_case("https"))
-        });
+    let secure = crate::oidc::forwarded_https(headers);
     if let Some(cookie) = state
         .auth
         .cookie(secure, auth::now())
@@ -246,13 +251,18 @@ pub(crate) fn login_page(state: &AppState, headers: &HeaderMap, html: &'static s
     res
 }
 
-pub(crate) async fn dashboard_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    login_page(&state, &headers, DASHBOARD_HTML)
+pub(crate) async fn dashboard_page(
+    State(state): State<AppState>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    login_page(&state, &headers, &uri, DASHBOARD_HTML)
 }
 
 pub(crate) async fn handoff_page(
     State(state): State<AppState>,
     Query(query): Query<HashMap<String, String>>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
 ) -> Response {
     let html: &str = if query.contains_key("sessions") {
@@ -260,7 +270,7 @@ pub(crate) async fn handoff_page(
     } else {
         &HANDOFF_HTML
     };
-    login_page(&state, &headers, html)
+    login_page(&state, &headers, &uri, html)
 }
 
 /// A token for tools that cannot send the cookie or a header (`?auth=` on a
