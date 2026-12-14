@@ -40,11 +40,16 @@
           adblock = pkgs.callPackage ./nix/adblock.nix { };
           # The Python client (python/), for Home Assistant integrations and scripts.
           browser-daemon-client = pkgs.python3Packages.callPackage ./nix/python-client.nix { };
+          # The Home Assistant integration, built against Home Assistant's Python.
+          home-assistant-component = pkgs.callPackage ./nix/home-assistant-component.nix {
+            browser-daemon-client = pkgs.home-assistant.python3Packages.callPackage ./nix/python-client.nix { };
+          };
         in
         {
           packages = {
             default = browser-daemon;
             inherit browser-daemon browser-daemon-client;
+            browser_daemon = home-assistant-component;
             inherit (browser) firefox-addon chromium-addon browser-native-host;
             inherit (adblock) ublock-origin-lite ublock-origin-xpi;
             # The live view's vault (an --extension-dir), from rbw.
@@ -114,7 +119,13 @@
         checks = self.checks.${system} or { };
       });
 
-      overlays.default = _final: prev: {
+      overlays.default = final: prev: {
+        # pkgs.home-assistant-custom-components.browser_daemon
+        home-assistant-custom-components = prev.home-assistant-custom-components // {
+          browser_daemon = final.callPackage ./nix/home-assistant-component.nix {
+            browser-daemon-client = final.home-assistant.python3Packages.browser-daemon-client;
+          };
+        };
         browser-daemon = prev.callPackage ./nix/package.nix {
           inherit rev;
           craneLib = crane.mkLib prev;

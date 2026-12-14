@@ -79,6 +79,10 @@ Release archives (Linux, glibc and static musl) with checksums and build
 attestations are on the [releases page](https://github.com/pschmitt/browser-daemon/releases).
 See [docs/nixos.md](docs/nixos.md) for the options and the mesh.
 
+The Home Assistant integration is `packages.<system>.browser_daemon`, or
+`pkgs.home-assistant-custom-components.browser_daemon` with
+`overlays.default`, for `services.home-assistant.customComponents`.
+
 ## Quick start
 
 ```js
