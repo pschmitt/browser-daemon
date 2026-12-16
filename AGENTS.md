@@ -3,11 +3,15 @@
 ## Project and validation
 
 Browser Daemon is a Rust browser automation daemon with a browser extension,
-Python client, and Home Assistant integration. Keep their versions and shared
-assets aligned with the release instructions below.
+Python client, Home Assistant integration, and Home Assistant app (multi-arch
+Nix container image). Keep their versions and shared assets aligned with the
+release instructions below.
 
 - Run `just check` for Rust checks and formatting, `just test` for Rust tests,
   and `just browser-check` for extension checks.
+- Run `python3 -m unittest discover -s container -v` for Home Assistant app
+  launcher changes, and `ci/verify-container.sh` against `.#docker` for
+  container image changes.
 - Use the narrowest relevant checks for changes in Python, Nix, or the
   Home Assistant integration; follow that component's README and CI workflow.
 - Before changing CI, check for a reusable workflow or action in
@@ -45,6 +49,28 @@ Release with `just release-prepare X.Y.Z`, then `just release-tag` (they run
 release workflow signs the browser extension, publishes it and then commits
 its hashes to `browser/packages/metadata.json` on `main`. Any extension source
 change needs a new version, because AMO signs each version only once.
+
+## Home Assistant app & container image
+
+The multi-arch container image (`ghcr.io/pschmitt/browser-daemon`, `linux/amd64`
+and `linux/arm64`) is built with Nix (`nix/docker.nix`, `.#docker`) and bundles
+both Chromium and Firefox with uBlock Origin. `tools/release-hooks.sh` bumps
+`browser-daemon/config.yaml` alongside `Cargo.toml`, and `.github/workflows/docker.yaml`
+publishes the matching `X.Y.Z` tag on GHCR when `vX.Y.Z` is tagged (and on `main`
+pushes).
+
+The app is also mirrored in `pschmitt/home-assistant-apps` (`browser-daemon/`,
+referencing `ghcr.io/pschmitt/browser-daemon` without a `Dockerfile`). When
+releasing or rolling out:
+
+- Wait for `.github/workflows/docker.yaml` to publish `ghcr.io/pschmitt/browser-daemon:X.Y.Z`
+  for both `amd64` and `arm64`.
+- Sync any `browser-daemon/` option, translation, or doc changes to
+  `pschmitt/home-assistant-apps` (Renovate tracks the `version` field in
+  `browser-daemon/config.yaml` automatically from GitHub releases).
+- Reload the store and update the `03ec0e81_browser-daemon` app on every Home
+  Assistant instance running it, then verify the nodes are online in the mesh
+  (`browser-daemon node list`).
 
 ## Python client
 
