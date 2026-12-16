@@ -27,3 +27,32 @@ jobs:
     with:
       image-name: pschmitt/browser-daemon
       publish: ${{ github.event_name != 'pull_request' }}
+
+  # Home Assistant Supervisor pulls `image:version` from browser-daemon/config.yaml.
+  # docker-native.yaml tags `:<version>` on tag pushes; on main pushes, seed the
+  # app's version tag if it does not exist yet so the HA app is immediately installable.
+  tag-ha-app:
+    needs: [docker]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Ensure HA app version tag exists on GHCR
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version: *"\(.*\)"$/\1/p' browser-daemon/config.yaml | head -n1)
+          test -n "$version" || { echo "::error::Could not read version from browser-daemon/config.yaml"; exit 1; }
+          image="ghcr.io/pschmitt/browser-daemon"
+          if docker buildx imagetools inspect "${image}:${version}" >/dev/null 2>&1; then
+            echo "${image}:${version} already exists on GHCR; leaving it untouched."
+          else
+            docker buildx imagetools create -t "${image}:${version}" "${image}:sha-${GITHUB_SHA}"
+          fi
