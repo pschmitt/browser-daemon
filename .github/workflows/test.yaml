@@ -34,6 +34,12 @@ jobs:
           "$RUNNER_TEMP/venv/bin/pytest" -q
       - name: Build
         run: pipx run build --outdir dist
+  container:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Test Home Assistant app launcher
+        run: python3 -m unittest discover -s container -v
   pin:
     uses: pschmitt/ci-workflows/.github/workflows/verify-pin.yaml@main
     with:

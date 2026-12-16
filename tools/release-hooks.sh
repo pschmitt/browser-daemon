@@ -14,9 +14,12 @@ bump_version() {
   # (the release workflow uploads it to PyPI), so Renovate never has to follow.
   sed -i "s/\"browser-daemon-client==[^\"]*\"/\"browser-daemon-client==$1\"/" \
     "$(repo_root)/custom_components/browser_daemon/manifest.json"
+  sed -i "s/^version: \".*\"$/version: \"$1\"/" \
+    "$(repo_root)/browser-daemon/config.yaml"
 }
 
 release_files() {
   printf '%s\n' Cargo.toml Cargo.lock python/pyproject.toml \
-    custom_components/browser_daemon/manifest.json
+    custom_components/browser_daemon/manifest.json \
+    browser-daemon/config.yaml
 }

@@ -83,6 +83,10 @@ The Home Assistant integration is `packages.<system>.browser_daemon`, or
 `pkgs.home-assistant-custom-components.browser_daemon` with
 `overlays.default`, for `services.home-assistant.customComponents`.
 
+To run a node in Docker or as a Home Assistant app, use `ghcr.io/pschmitt/browser-daemon`
+or add this repository (or [`pschmitt/home-assistant-apps`](https://github.com/pschmitt/home-assistant-apps))
+in Home Assistant's App Store; see [browser-daemon/DOCS.md](browser-daemon/DOCS.md).
+
 ## Quick start
 
 ```js

@@ -1,0 +1,29 @@
+name: docker
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request: {}
+  workflow_dispatch: {}
+  schedule:
+    - cron: '15 3 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  docker:
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    uses: pschmitt/ci-workflows/.github/workflows/docker-native.yaml@main
+    with:
+      image-name: pschmitt/browser-daemon
+      publish: ${{ github.event_name != 'pull_request' }}
