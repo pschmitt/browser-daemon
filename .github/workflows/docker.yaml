@@ -60,9 +60,5 @@ jobs:
           else
             version=$(sed -n 's/^version: *"\(.*\)"$/\1/p' browser-daemon/config.yaml | head -n1)
             test -n "$version" || { echo "::error::Could not read version from browser-daemon/config.yaml"; exit 1; }
-            if docker buildx imagetools inspect "${image}:${version}" >/dev/null 2>&1; then
-              echo "${image}:${version} already exists on GHCR; leaving it untouched."
-            else
-              docker buildx imagetools create -t "${image}:${version}" "${image}:latest"
-            fi
+            docker buildx imagetools create -t "${image}:${version}" "${image}:latest"
           fi
