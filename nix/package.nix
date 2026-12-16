@@ -66,9 +66,8 @@ let
         ../python
         ../custom_components
         ../browser-daemon
+        ../ci
         ../container
-        ../Dockerfile
-        ../.dockerignore
         ../repository.yaml
         ../hacs.json
         ../flake.nix

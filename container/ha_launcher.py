@@ -18,11 +18,12 @@ from typing import Any
 OPTIONS_PATH = Path("/data/options.json")
 DATA_DIR = Path("/data")
 SECRETS_DIR = Path("/run/browser-daemon")
-BROWSER_DAEMON_BIN = "/usr/bin/browser-daemon"
-CHROMIUM_BIN = "/usr/local/bin/chromium-wrapper"
-XDOTOOL_BIN = "/usr/bin/xdotool"
-XVFB_BIN = "/usr/bin/Xvfb"
-FFMPEG_BIN = "/usr/bin/ffmpeg"
+BROWSER_DAEMON_BIN = os.environ.get("BROWSER_DAEMON_BIN", "/usr/bin/browser-daemon")
+CHROMIUM_BIN = os.environ.get("BROWSER_DAEMON_CHROMIUM_BIN", "/usr/local/bin/chromium-wrapper")
+XDOTOOL_BIN = os.environ.get("BROWSER_DAEMON_XDOTOOL_BIN", "/usr/bin/xdotool")
+XVFB_BIN = os.environ.get("BROWSER_DAEMON_XVFB_BIN", "/usr/bin/Xvfb")
+FFMPEG_BIN = os.environ.get("BROWSER_DAEMON_FFMPEG_BIN", "/usr/bin/ffmpeg")
+CHROMIUM_ADBLOCK_DIR = os.environ.get("BROWSER_DAEMON_CHROMIUM_ADBLOCK", "")
 BIND_PORT = 3001
 
 
@@ -167,6 +168,8 @@ def build_command(
         "--recordings-dir",
         str(recordings_dir),
     ]
+    if CHROMIUM_ADBLOCK_DIR:
+        argv.extend(["--chromium-adblock", CHROMIUM_ADBLOCK_DIR])
 
     node_name = _str(options.get("node_name"))
     if node_name:

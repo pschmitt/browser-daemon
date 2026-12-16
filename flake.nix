@@ -44,11 +44,15 @@
           home-assistant-component = pkgs.callPackage ./nix/home-assistant-component.nix {
             browser-daemon-client = pkgs.home-assistant.python3Packages.callPackage ./nix/python-client.nix { };
           };
+          docker = pkgs.callPackage ./nix/docker.nix {
+            inherit browser-daemon;
+            inherit (adblock) ublock-origin-lite;
+          };
         in
         {
           packages = {
             default = browser-daemon;
-            inherit browser-daemon browser-daemon-client;
+            inherit browser-daemon browser-daemon-client docker;
             browser_daemon = home-assistant-component;
             inherit (browser) firefox-addon chromium-addon browser-native-host;
             inherit (adblock) ublock-origin-lite ublock-origin-xpi;

@@ -21,19 +21,24 @@ jobs:
     permissions:
       contents: read
       packages: write
-      id-token: write
-      attestations: write
-    uses: pschmitt/ci-workflows/.github/workflows/docker-native.yaml@main
+    uses: pschmitt/ci-workflows/.github/workflows/nix-image.yaml@main
     with:
-      image-name: pschmitt/browser-daemon
+      image-name: ghcr.io/pschmitt/browser-daemon
+      package: .#docker
+      platforms: linux/amd64,linux/arm64
+      test-script: ci/verify-container.sh
       publish: ${{ github.event_name != 'pull_request' }}
+    secrets:
+      s3_store: ${{ secrets.NIKS3_S3_STORE }}
+      s3_access_key: ${{ secrets.NIKS3_S3_ACCESS_KEY }}
+      s3_secret_key: ${{ secrets.NIKS3_S3_SECRET_KEY }}
 
   # Home Assistant Supervisor pulls `image:version` from browser-daemon/config.yaml.
-  # docker-native.yaml tags `:<version>` on tag pushes; on main pushes, seed the
-  # app's version tag if it does not exist yet so the HA app is immediately installable.
+  # nix-image.yaml tags `latest`, `main`, `sha-<short>` and `vX.Y.Z` on tag pushes;
+  # seed/tag `<version>` (without leading `v`) so the HA app always resolves its version tag.
   tag-ha-app:
     needs: [docker]
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -45,14 +50,19 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
-      - name: Ensure HA app version tag exists on GHCR
+      - name: Tag HA app version on GHCR
         run: |
           set -euo pipefail
-          version=$(sed -n 's/^version: *"\(.*\)"$/\1/p' browser-daemon/config.yaml | head -n1)
-          test -n "$version" || { echo "::error::Could not read version from browser-daemon/config.yaml"; exit 1; }
           image="ghcr.io/pschmitt/browser-daemon"
-          if docker buildx imagetools inspect "${image}:${version}" >/dev/null 2>&1; then
-            echo "${image}:${version} already exists on GHCR; leaving it untouched."
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            version="${GITHUB_REF_NAME#v}"
+            docker buildx imagetools create -t "${image}:${version}" "${image}:${GITHUB_REF_NAME}"
           else
-            docker buildx imagetools create -t "${image}:${version}" "${image}:sha-${GITHUB_SHA}"
+            version=$(sed -n 's/^version: *"\(.*\)"$/\1/p' browser-daemon/config.yaml | head -n1)
+            test -n "$version" || { echo "::error::Could not read version from browser-daemon/config.yaml"; exit 1; }
+            if docker buildx imagetools inspect "${image}:${version}" >/dev/null 2>&1; then
+              echo "${image}:${version} already exists on GHCR; leaving it untouched."
+            else
+              docker buildx imagetools create -t "${image}:${version}" "${image}:latest"
+            fi
           fi
