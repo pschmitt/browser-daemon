@@ -68,8 +68,15 @@ pub async fn config(
     State(state): State<AppState>,
 ) -> Result<Response, StatusCode> {
     let mut origins = state.extension_origins.clone();
-    origins.extend(state.peers.read().await.values().cloned());
-    let mut origins = normalize_origins(origins).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    for peer in state.peers.read().await.values() {
+        if let Ok(extra) = normalize_origins(std::iter::once(peer.clone())) {
+            for origin in extra {
+                if !origins.contains(&origin) {
+                    origins.push(origin);
+                }
+            }
+        }
+    }
     origins.sort();
     let mut response = Json(json!({"origins": origins})).into_response();
     if let Some(origin) = headers
@@ -1280,8 +1287,15 @@ async fn current_extension_origins(
     peers: &tokio::sync::RwLock<HashMap<String, String>>,
 ) -> Result<Vec<String>, ()> {
     let mut origins = extension_origins.to_vec();
-    origins.extend(peers.read().await.values().cloned());
-    let mut origins = normalize_origins(origins).map_err(|_| ())?;
+    for peer in peers.read().await.values() {
+        if let Ok(extra) = normalize_origins(std::iter::once(peer.clone())) {
+            for origin in extra {
+                if !origins.contains(&origin) {
+                    origins.push(origin);
+                }
+            }
+        }
+    }
     origins.sort();
     Ok(origins)
 }

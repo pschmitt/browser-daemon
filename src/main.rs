@@ -707,9 +707,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             peer_map.insert(trimmed.clone(), trimmed);
         }
     }
-    let extension_origins = extension::normalize_origins(
-        std::iter::once(public_url.clone()).chain(args.extension_origins),
-    )?;
+    // Explicit --extension-origin flags are strictly validated (HTTPS or loopback).
+    // public_url may be plain HTTP on a private VPN mesh (e.g. a Home Assistant app),
+    // so only include it as an extension origin when it qualifies.
+    let mut extension_origins = extension::normalize_origins(args.extension_origins)?;
+    if let Ok(extra) = extension::normalize_origins(std::iter::once(public_url.clone())) {
+        for origin in extra {
+            if !extension_origins.contains(&origin) {
+                extension_origins.push(origin);
+            }
+        }
+    }
 
     let cluster_secret = if let Some(ref path) = args.cluster_secret_file {
         match fs::read_to_string(path).await {
