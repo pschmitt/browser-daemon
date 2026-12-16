@@ -89,20 +89,27 @@ EOF
     printf 'Unexpected node in /health: %s\n' "$health" >&2
     return 1
   }
-
-  local sess sid
-  sess="$(curl --fail --silent -X POST \
-    -H "Authorization: Bearer $secret" \
-    -H "Content-Type: application/json" \
-    -d '{"url":"about:blank"}' \
-    "http://127.0.0.1:${http_port}/api/sessions")"
-  sid="$(jq -r '.id' <<< "$sess")"
-  [[ -n "$sid" && "$sid" != "null" ]] || {
-    printf 'Failed to launch Chromium session: %s\n' "$sess" >&2
+  jq -e '(.supported_engines | index("chromium")) and (.supported_engines | index("firefox"))' <<< "$health" >/dev/null || {
+    printf 'Expected both chromium and firefox in supported_engines: %s\n' "$health" >&2
     return 1
   }
-  curl --fail --silent -X DELETE -H "Authorization: Bearer $secret" \
-    "http://127.0.0.1:${http_port}/api/sessions/${sid}" >/dev/null
+
+  local engine sess sid
+  for engine in chromium firefox
+  do
+    sess="$(curl --fail --silent -X POST \
+      -H "Authorization: Bearer $secret" \
+      -H "Content-Type: application/json" \
+      -d "{\"engine\":\"${engine}\",\"url\":\"about:blank\"}" \
+      "http://127.0.0.1:${http_port}/api/sessions")"
+    sid="$(jq -r '.id' <<< "$sess")"
+    [[ -n "$sid" && "$sid" != "null" ]] || {
+      printf 'Failed to launch %s session: %s\n' "$engine" "$sess" >&2
+      return 1
+    }
+    curl --fail --silent -X DELETE -H "Authorization: Bearer $secret" \
+      "http://127.0.0.1:${http_port}/api/sessions/${sid}" >/dev/null
+  done
 
   # Verify SOCKS5 and HTTP proxy listeners accept connections (and reject bad auth cleanly).
   python3 -c '
@@ -112,7 +119,7 @@ for port in (int(sys.argv[1]), int(sys.argv[2])):
         pass
 ' "$socks_port" "$proxy_port"
 
-  printf '%s\n' 'Nix image: CLI, HA launcher, /health, Chromium session, SOCKS5 and HTTP proxy passed.'
+  printf '%s\n' 'Nix image: CLI, HA launcher, /health, Chromium and Firefox sessions, SOCKS5 and HTTP proxy passed.'
 )
 
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]

@@ -20,10 +20,12 @@ DATA_DIR = Path("/data")
 SECRETS_DIR = Path("/run/browser-daemon")
 BROWSER_DAEMON_BIN = os.environ.get("BROWSER_DAEMON_BIN", "/usr/bin/browser-daemon")
 CHROMIUM_BIN = os.environ.get("BROWSER_DAEMON_CHROMIUM_BIN", "/usr/local/bin/chromium-wrapper")
+FIREFOX_BIN = os.environ.get("BROWSER_DAEMON_FIREFOX_BIN", "")
 XDOTOOL_BIN = os.environ.get("BROWSER_DAEMON_XDOTOOL_BIN", "/usr/bin/xdotool")
 XVFB_BIN = os.environ.get("BROWSER_DAEMON_XVFB_BIN", "/usr/bin/Xvfb")
 FFMPEG_BIN = os.environ.get("BROWSER_DAEMON_FFMPEG_BIN", "/usr/bin/ffmpeg")
 CHROMIUM_ADBLOCK_DIR = os.environ.get("BROWSER_DAEMON_CHROMIUM_ADBLOCK", "")
+FIREFOX_ADBLOCK_XPI = os.environ.get("BROWSER_DAEMON_FIREFOX_ADBLOCK", "")
 BIND_PORT = 3001
 
 
@@ -170,6 +172,10 @@ def build_command(
     ]
     if CHROMIUM_ADBLOCK_DIR:
         argv.extend(["--chromium-adblock", CHROMIUM_ADBLOCK_DIR])
+    if FIREFOX_BIN:
+        argv.extend(["--firefox", FIREFOX_BIN])
+    if FIREFOX_ADBLOCK_XPI:
+        argv.extend(["--firefox-adblock", FIREFOX_ADBLOCK_XPI])
 
     node_name = _str(options.get("node_name"))
     if node_name:

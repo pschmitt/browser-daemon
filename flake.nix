@@ -46,7 +46,7 @@
           };
           docker = pkgs.callPackage ./nix/docker.nix {
             inherit browser-daemon;
-            inherit (adblock) ublock-origin-lite;
+            inherit (adblock) ublock-origin-lite ublock-origin-xpi;
           };
         in
         {

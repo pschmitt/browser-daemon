@@ -2,6 +2,7 @@
   pkgs,
   browser-daemon,
   ublock-origin-lite,
+  ublock-origin-xpi,
 }:
 let
   fontsConf = pkgs.makeFontsConf {
@@ -40,11 +41,13 @@ let
       --bind 0.0.0.0:3001 \
       --display-mode per-session \
       --chromium ${chromiumWrapper}/bin/chromium-wrapper \
+      --firefox ${pkgs.firefox}/bin/firefox \
       --xvfb ${pkgs.xorg-server}/bin/Xvfb \
       --xdotool ${pkgs.xdotool}/bin/xdotool \
       --ffmpeg ${pkgs.ffmpeg}/bin/ffmpeg \
       --video-ffmpeg ${pkgs.ffmpeg}/bin/ffmpeg \
       --chromium-adblock ${ublock-origin-lite} \
+      --firefox-adblock ${ublock-origin-xpi}/ublock-origin.xpi \
       --profile-dir /var/lib/browser-daemon/profiles \
       --recordings-dir /var/lib/browser-daemon/recordings
   '';
@@ -65,6 +68,7 @@ pkgs.dockerTools.buildLayeredImage {
     pkgs.coreutils
     pkgs.dockerTools.fakeNss
     pkgs.ffmpeg
+    pkgs.firefox
     pkgs.fontconfig
     pkgs.liberation_ttf
     pkgs.noto-fonts-color-emoji
@@ -104,17 +108,19 @@ pkgs.dockerTools.buildLayeredImage {
       "FONTCONFIG_FILE=${fontsConf}"
       "BROWSER_DAEMON_BIN=${browser-daemon}/bin/browser-daemon"
       "BROWSER_DAEMON_CHROMIUM_BIN=${chromiumWrapper}/bin/chromium-wrapper"
+      "BROWSER_DAEMON_FIREFOX_BIN=${pkgs.firefox}/bin/firefox"
       "BROWSER_DAEMON_XVFB_BIN=${pkgs.xorg-server}/bin/Xvfb"
       "BROWSER_DAEMON_XDOTOOL_BIN=${pkgs.xdotool}/bin/xdotool"
       "BROWSER_DAEMON_FFMPEG_BIN=${pkgs.ffmpeg}/bin/ffmpeg"
       "BROWSER_DAEMON_CHROMIUM_ADBLOCK=${ublock-origin-lite}"
+      "BROWSER_DAEMON_FIREFOX_ADBLOCK=${ublock-origin-xpi}/ublock-origin.xpi"
     ];
     Labels = {
       "org.opencontainers.image.source" = "https://github.com/pschmitt/browser-daemon";
       "org.opencontainers.image.version" = browser-daemon.version;
       "org.opencontainers.image.licenses" = "GPL-3.0-only";
       "org.opencontainers.image.description" =
-        "Remote Chromium browser node, SOCKS5 egress, and HTTP proxy for a browser-daemon mesh";
+        "Remote Chromium & Firefox browser node, SOCKS5 egress, and HTTP proxy for a browser-daemon mesh";
     };
   };
 }
