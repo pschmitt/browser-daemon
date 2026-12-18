@@ -92,7 +92,8 @@ identity), and works with `tabs open` too. The name matches exactly, or
 otherwise ignoring case; a `cookieStoreId` such as `firefox-container-2`
 works as well. An unknown name fails and lists the browser's containers.
 Chromium has no containers, so it refuses the option; managed sessions refuse
-it too. The MCP tool `browser_shared_open_tab` takes the same `container`.
+it too. It needs the extension 0.24.1 or newer, since older ones would open the
+tab outside the container: the daemon refuses the option for them. The MCP tool `browser_shared_open_tab` takes the same `container`.
 
 Read what a tab shows with `tabs text ID`, `tabs html ID`, `tabs screenshot
 ID` and `tabs pdf ID`. Text and HTML go to stdout (or a FILE). A screenshot (PNG) or PDF goes

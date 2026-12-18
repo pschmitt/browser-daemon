@@ -39,7 +39,7 @@ fn node_for(state: &AppState, id: Uuid) -> Result<Arc<Node>, ApiError> {
     Ok(node)
 }
 
-fn version_at_least(version: &str, want: (u64, u64, u64)) -> bool {
+pub(crate) fn version_at_least(version: &str, want: (u64, u64, u64)) -> bool {
     let mut parts = version.split('.').map(|p| p.parse::<u64>().unwrap_or(0));
     let have = (
         parts.next().unwrap_or(0),

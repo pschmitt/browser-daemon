@@ -894,6 +894,15 @@ pub fn automation_allowed(method: &str, params: &Value) -> bool {
     )
 }
 
+/// The first extension release that knows `container`.
+const CONTAINERS_SINCE: (u64, u64, u64) = (0, 24, 1);
+pub(crate) const CONTAINERS_OUTDATED: &str =
+    "The browser's extension is too old to open tabs in containers (it needs 0.24.1 or newer)";
+
+pub(crate) fn containers_supported(extension_version: &str) -> bool {
+    automation::version_at_least(extension_version, CONTAINERS_SINCE)
+}
+
 fn valid_container_param(container: &Value) -> bool {
     container.is_null() || valid_container(container.as_str())
 }
@@ -986,6 +995,12 @@ pub async fn command(
             StatusCode::FORBIDDEN,
             "Action is not permitted for this tab",
         ));
+    }
+    // An older extension ignores `container` and would open the tab outside it.
+    if !command.params["container"].is_null()
+        && !containers_supported(&node.info.lock().unwrap().version)
+    {
+        return Err(failure(StatusCode::CONFLICT, CONTAINERS_OUTDATED));
     }
     let response = ask(&node, command.tab, &command.action, command.params).await?;
     // Revocation/expiry wins even when a response was already being delivered.
@@ -2423,5 +2438,15 @@ mod tests {
             assert!(!valid_command(&open(action, json!("x".repeat(257))), true));
             assert!(!valid_command(&open(action, json!("Work")), false));
         }
+    }
+
+    #[test]
+    fn containers_need_a_new_enough_extension() {
+        use super::containers_supported;
+        assert!(!containers_supported(""));
+        assert!(!containers_supported("0.24.0"));
+        assert!(containers_supported("0.24.1"));
+        assert!(containers_supported("0.25.0"));
+        assert!(containers_supported("1.0.0"));
     }
 }

@@ -673,6 +673,9 @@ async fn open_tab(
                 "no matching local browser is connected",
             );
         };
+        if req.container.is_some() && !crate::extension::containers_supported(&client.extension) {
+            return error(StatusCode::CONFLICT, crate::extension::CONTAINERS_OUTDATED);
+        }
         client.prefix.clone()
     };
     let action = if req.tab_group.is_some() {
