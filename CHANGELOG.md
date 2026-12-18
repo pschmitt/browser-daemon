@@ -19,6 +19,24 @@
   [Access control](docs/access-control.md#openid-connect-sign-in). Without it
   nothing changes. Behind a proxy that rewrites `Host`, the OIDC redirect URI
   follows the first `X-Forwarded-Host` value when the node answers to it.
+* Container image `ghcr.io/pschmitt/browser-daemon` (`linux/amd64`, `linux/arm64`),
+  built with Nix (`.#docker`), with Chromium and Firefox (both with uBlock Origin),
+  and a Home Assistant app (`browser-daemon/`) that runs it. Every `vX.Y.Z` tag
+  publishes the matching image tag.
+* Nix: the Home Assistant integration is packaged as `packages.<system>.browser_daemon`
+  and `pkgs.home-assistant-custom-components.browser_daemon` (`overlays.default`).
+
+### Changed
+
+* A plain-HTTP `public_url` and mesh peer URLs (for example on a private VPN,
+  as the Home Assistant app uses) no longer break the extension origins: only
+  URLs that qualify (HTTPS or loopback) become extension origins.
+* Terminal previews stay stable when several tmux clients show the TUI.
+* Bundled rbw 2.56.2, and dependency updates.
+
+### Fixed
+
+* The Firefox favicon has its proper proportions.
 
 ## [0.24.0] - 2026-12-10
 
