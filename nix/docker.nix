@@ -18,7 +18,7 @@ let
 
   haLauncher = pkgs.stdenvNoCC.mkDerivation {
     pname = "browser-daemon-ha-launcher";
-    version = browser-daemon.version;
+    inherit (browser-daemon) version;
     src = ../container;
     dontBuild = true;
     installPhase = ''
