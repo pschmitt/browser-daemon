@@ -237,7 +237,8 @@ try {
   await view.evaluate(`window.__savedPasskeyAgent = passkeyAgent; window.__passkeyEntry = null; passkeyAgent = async (_rp, find, _note, entry) => { if (find) return [{id:'personal',name:'Example',user:'alice'}, {id:'work',name:'Example Work',user:'alice-work'}]; window.__passkeyEntry = entry; return {}; }; void askPasskey({rpId:'example.org',challenge:'AQID',allow:[]}); true`);
   const prompt = (expression) => inFrame(view, '/handoff/ext/rbw/passkey.html', expression);
   await until(() => prompt(`document.querySelectorAll('.passkey-choice').length === 2`));
-  assert.equal(await prompt(`document.getElementById('approval-origin').textContent`), 'example.org');
+  // rbw 2.54.0 dropped the prompt's site badge (#approval-origin).
+  assert.equal(await prompt(`document.getElementById('approval-title').textContent`), 'Sign in with a passkey');
   await prompt(`[...document.querySelectorAll('.passkey-choice')].find(b => b.textContent.includes('Example Work')).click(); true`);
   await until(() => view.evaluate(`window.__passkeyEntry === 'work' && !document.getElementById('passkeyDialog').open`));
   await view.evaluate(`passkeyAgent = async () => ({locked:true}); void askPasskey({rpId:'locked.example',challenge:'AQID',allow:[]}); true`);
@@ -253,7 +254,7 @@ try {
   assert.equal(logins.kind, 'logins');
   await agent(`/secret-agent/${logins.id}`, {method: 'POST', body: JSON.stringify({ok: true, info: [{id: 'personal', name: 'Example', user: 'alice'}, {id: 'work', name: 'Example Work', user: 'alice-work'}]})});
   await until(() => prompt(`document.querySelectorAll('.passkey-choice').length === 3 && document.getElementById('approval-title').textContent === 'Create a passkey'`));
-  assert.equal(await prompt(`document.getElementById('approval-origin').textContent`), 'example.org \u00b7 alice');
+  await until(() => prompt(`/example\\.org/.test(document.getElementById('approval-description').textContent)`));
   await prompt(`[...document.querySelectorAll('#approval-items .passkey-choice')].find(b => b.textContent.includes('Example Work')).click(); true`);
   assert.equal(await view.evaluate(`window.__made`), null, 'replacing asks twice');
   await prompt(`[...document.querySelectorAll('#approval-items .passkey-choice')].find(b => b.textContent.includes('Example Work')).click(); true`);
