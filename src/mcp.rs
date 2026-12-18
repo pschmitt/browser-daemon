@@ -552,7 +552,8 @@ fn own_tools_with(
         "inputSchema": {"type": "object", "properties": {
             "daemon": {"type": "string", "description": "Hosting daemon reported by browser_shared_nodes."},
             "browser": {"type": "string", "description": "Browser UUID reported by browser_shared_nodes."},
-            "target": {"type": "string", "description": "URL or search terms."}
+            "target": {"type": "string", "description": "URL or search terms."},
+            "container": {"type": "string", "description": "Firefox only: open the tab in this container (contextual identity), by name, e.g. \"Work\", or cookieStoreId. An unknown name fails and lists the browser's containers."}
         }, "required": ["browser", "target"], "additionalProperties": false},
         "annotations": {"title": "Open tab in shared browser", "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true}
     }));
@@ -2264,6 +2265,15 @@ impl State {
             .as_str()
             .and_then(crate::extension::tab_target)
             .ok_or("Expected a URL or search terms")?;
+        let container = match &args["container"] {
+            Value::Null => None,
+            value => Some(
+                value
+                    .as_str()
+                    .filter(|name| crate::extension::valid_container(Some(name)))
+                    .ok_or("Expected a container name")?,
+            ),
+        };
         let daemon = args["daemon"].as_str();
         let overview = self.overview().await?;
         let daemon = daemon.unwrap_or(&overview.local_node.name);
@@ -2293,7 +2303,7 @@ impl State {
         let reply = self
             .extension_request(
                 &format!("{prefix}/extension/nodes/{id}/command"),
-                Some(json!({ "tab": tab, "action": "open", "params": { "url": url, "agent": true } })),
+                Some(json!({ "tab": tab, "action": "open", "params": { "url": url, "agent": true, "container": container } })),
             )
             .await?;
         let tab = reply["result"]["tab"].as_u64().ok_or_else(|| {

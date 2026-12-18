@@ -616,6 +616,9 @@ struct OpenRequest {
     #[serde(default)]
     background: bool,
     tab_group: Option<String>,
+    /// A Firefox container, by name or cookieStoreId.
+    #[serde(default)]
+    container: Option<String>,
 }
 
 async fn open_tab(
@@ -639,6 +642,9 @@ async fn open_tab(
             StatusCode::BAD_REQUEST,
             "invalid or reserved tab group name",
         );
+    }
+    if req.container.is_some() && !crate::extension::valid_container(req.container.as_deref()) {
+        return error(StatusCode::BAD_REQUEST, "invalid container name");
     }
     let client = {
         let tabs = app.tabs.lock().expect("tabs");
@@ -674,7 +680,7 @@ async fn open_tab(
     } else {
         "open"
     };
-    let cmd = json!({"action": action, "url": req.url, "background": req.background, "tab_group": req.tab_group});
+    let cmd = json!({"action": action, "url": req.url, "background": req.background, "tab_group": req.tab_group, "container": req.container});
     match command(&app, &client, cmd).await {
         Ok(result) => {
             Json(json!({"ok": true, "id": format!("{client}:{}", result["tab"])})).into_response()

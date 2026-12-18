@@ -4,6 +4,11 @@
 
 ### Added
 
+* Firefox containers: `tabs new --container NAME` and `tabs open --container NAME`,
+  `container` in `POST /v1/tabs/open` and in the MCP tool `browser_shared_open_tab`
+  open the tab in that container (by name or `cookieStoreId`) of an extension
+  browser. The Firefox extension asks for the `contextualIdentities` permission.
+  Chromium has no containers and refuses the option.
 * Native OpenID Connect sign-in (`services.browser-daemon.oidc.*`, `--oidc-issuer-url`,
   `--oidc-client-id`, `--oidc-client-secret-file`, `--oidc-allowed-group`): the
   dashboard and the live view send a browser without a sign-in to the provider

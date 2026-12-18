@@ -267,6 +267,9 @@ enum TabsCommand {
         /// Reuse or create a named tab group in the target browser window.
         #[arg(long)]
         tab_group: Option<String>,
+        /// Open it in this Firefox container (name or cookieStoreId).
+        #[arg(long)]
+        container: Option<String>,
     },
     /// Open a URL in a new tab of this machine's browser (`--browser NAME` to
     /// pick one); prints the new tab's id.
@@ -286,6 +289,9 @@ enum TabsCommand {
         /// Reuse or create a named tab group in the browser window.
         #[arg(long)]
         tab_group: Option<String>,
+        /// Open it in this Firefox container (name or cookieStoreId).
+        #[arg(long)]
+        container: Option<String>,
     },
 }
 
@@ -936,10 +942,14 @@ pub async fn tabs(args: TabsArgs) -> R<()> {
         local,
         background,
         tab_group,
+        container,
     }) = &args.command
     {
         if !crate::extension::valid_tab_group(tab_group.as_deref()) {
             return fail(2, "Invalid or reserved tab group name");
+        }
+        if container.is_some() && !crate::extension::valid_container(container.as_deref()) {
+            return fail(2, "Invalid container name");
         }
         let target = crate::extension::tab_target(&target.join(" "));
         let opened = if !local && (node.is_some() || session.is_some()) {
@@ -950,6 +960,7 @@ pub async fn tabs(args: TabsArgs) -> R<()> {
                 target.as_deref(),
                 crate::ctl::TabOpenOptions {
                     group: tab_group.as_deref(),
+                    container: container.as_deref(),
                     background: *background,
                 },
             )
@@ -960,6 +971,7 @@ pub async fn tabs(args: TabsArgs) -> R<()> {
                 "client": node,
                 "background": background,
                 "tab_group": tab_group,
+                "container": container,
             });
             tokio::task::block_in_place(|| {
                 local_request(
@@ -984,11 +996,12 @@ pub async fn tabs(args: TabsArgs) -> R<()> {
         browser,
         background,
         tab_group,
+        container,
         ..
     }) = &args.command
     {
         let local = client.local.clone();
-        let body = serde_json::json!({"url": url, "client": browser, "background": background, "tab_group": tab_group});
+        let body = serde_json::json!({"url": url, "client": browser, "background": background, "tab_group": tab_group, "container": container});
         let opened = tokio::task::block_in_place(|| {
             local_request(&local, "POST", "/v1/tabs/open", Some(&body), CONTROL_WAIT)
         })?;

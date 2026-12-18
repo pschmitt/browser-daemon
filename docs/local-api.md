@@ -77,6 +77,7 @@ machine.
 
 ```sh
 browser-daemon tabs new --node my-firefox --tab-group Research example.org
+browser-daemon tabs new --node my-firefox --container Work example.org
 browser-daemon tabs new --daemon my-daemon example.org
 browser-daemon tabs new --local --node firefox example.org
 browser-daemon tabs new --session my-running-session example.org
@@ -85,6 +86,13 @@ browser-daemon tabs new --session my-running-session example.org
 `--tab-group GROUP` reuses a group with that title in the browser window or
 creates one. It works with local and extension-backed browsers. The
 `Agents` group and idle cleanup apply to tabs opened by MCP.
+
+`--container NAME` opens the tab in that Firefox container (contextual
+identity), and works with `tabs open` too. The name matches exactly, or
+otherwise ignoring case; a `cookieStoreId` such as `firefox-container-2`
+works as well. An unknown name fails and lists the browser's containers.
+Chromium has no containers, so it refuses the option; managed sessions refuse
+it too. The MCP tool `browser_shared_open_tab` takes the same `container`.
 
 Read what a tab shows with `tabs text ID`, `tabs html ID`, `tabs screenshot
 ID` and `tabs pdf ID`. Text and HTML go to stdout (or a FILE). A screenshot (PNG) or PDF goes

@@ -640,9 +640,14 @@ fn valid_command(command: &Command, control: bool) -> bool {
         "suggest" => command.params["query"]
             .as_str()
             .is_some_and(|q| q.len() <= 200),
-        "navigate" | "open" => command.params["url"].as_str().is_some_and(page_url),
+        "navigate" => command.params["url"].as_str().is_some_and(page_url),
+        "open" => {
+            command.params["url"].as_str().is_some_and(page_url)
+                && valid_container_param(&command.params["container"])
+        }
         "open-tab" => {
             command.params["url"].as_str().is_some_and(page_url)
+                && valid_container_param(&command.params["container"])
                 && (command.params["tab_group"].is_null()
                     || command.params["tab_group"]
                         .as_str()
@@ -887,6 +892,16 @@ pub fn automation_allowed(method: &str, params: &Value) -> bool {
             | "IO.read"
             | "IO.close"
     )
+}
+
+fn valid_container_param(container: &Value) -> bool {
+    container.is_null() || valid_container(container.as_str())
+}
+
+/// A Firefox container (contextual identity), by name or cookieStoreId; the
+/// browser resolves it.
+pub(crate) fn valid_container(container: Option<&str>) -> bool {
+    container.is_some_and(|name| !name.trim().is_empty() && name.len() <= 256)
 }
 
 pub(crate) fn valid_tab_group(group: Option<&str>) -> bool {
@@ -2385,5 +2400,28 @@ mod tests {
             ));
         }
         assert!(cdp_allowed("Runtime.evaluate"));
+    }
+
+    #[test]
+    fn open_commands_accept_only_named_containers() {
+        use super::{valid_command, Command};
+        use serde_json::json;
+        let open = |action: &str, container| Command {
+            tab: 0,
+            action: action.into(),
+            params: json!({"url": "https://example.org/", "container": container}),
+        };
+        for action in ["open", "open-tab"] {
+            assert!(valid_command(&open(action, json!(null)), true));
+            assert!(valid_command(&open(action, json!("Work")), true));
+            assert!(valid_command(
+                &open(action, json!("firefox-container-2")),
+                true
+            ));
+            assert!(!valid_command(&open(action, json!("  ")), true));
+            assert!(!valid_command(&open(action, json!(3)), true));
+            assert!(!valid_command(&open(action, json!("x".repeat(257))), true));
+            assert!(!valid_command(&open(action, json!("Work")), false));
+        }
     }
 }

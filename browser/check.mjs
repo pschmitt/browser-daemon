@@ -920,6 +920,39 @@ test('ordinary remote and local opens can share a named group without agent owne
   assert.deepEqual(session.agentTabs ?? {}, {});
 });
 
+test('Firefox opens tabs in a named container; unknown names and Chromium fail', async () => {
+  const h = harness(true, {localApi: true});
+  h.api.contextualIdentities = {query: async () => [
+    {name: 'Personal', cookieStoreId: 'firefox-container-1'},
+    {name: 'Work', cookieStoreId: 'firefox-container-2'},
+  ]};
+  const socket = await h.pair();
+  await h.message({type: 'setControl', control: true});
+  socket.receive({type: 'command', id: 'work', tab: 0, action: 'open-tab', params: {url: 'https://work.example/', container: 'work'}});
+  socket.receive({type: 'command', id: 'store', tab: 0, action: 'open', params: {url: 'https://p.example/', container: 'firefox-container-1', agent: true}});
+  socket.receive({type: 'command', id: 'none', tab: 0, action: 'open-tab', params: {url: 'https://x.example/', container: 'Shopping'}});
+  await h.flush(); await h.flush();
+  const creates = h.calls.filter(c => c[0] === 'create').map(c => c[1]);
+  assert.equal(creates.find(c => c.url === 'https://work.example/').cookieStoreId, 'firefox-container-2');
+  assert.equal(creates.find(c => c.url === 'https://p.example/').cookieStoreId, 'firefox-container-1');
+  assert.ok(!creates.some(c => c.url === 'https://x.example/'), 'no tab for an unknown container');
+  assert.match(socket.sent.find(m => m.id === 'none').error, /No container named "Shopping" \(available: Personal, Work\)/);
+  // The local tab API (browser-daemon tabs open --container).
+  const port = h.nativePorts.find(p => p.name === LOCAL_HOST);
+  port.receive({type: 'command', id: 34, action: 'open', url: 'https://local.example/', container: 'Personal'});
+  await h.flush(); await h.flush();
+  assert.equal(port.posted.find(m => m.id === 34).ok, true);
+  assert.equal(h.calls.filter(c => c[0] === 'create').at(-1)[1].cookieStoreId, 'firefox-container-1');
+
+  const c = harness(false, {});
+  const chromium = await c.pair();
+  await c.message({type: 'setControl', control: true});
+  chromium.receive({type: 'command', id: 'ctr', tab: 0, action: 'open-tab', params: {url: 'https://x.example/', container: 'Work'}});
+  await c.flush(); await c.flush();
+  assert.match(chromium.sent.find(m => m.id === 'ctr').error, /Firefox only/);
+  assert.ok(!c.calls.some(call => call[0] === 'create'));
+});
+
 test('a requested foreground open activates the new tab and focuses its window', async () => {
   const h = harness(false, {});
   h.api.windows = {update: async (...args) => h.calls.push(['window', ...args])};

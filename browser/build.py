@@ -79,6 +79,8 @@ def main():
                 "webRequestFilterResponse", "history", "bookmarks",
                 # The daemon's authExport (an agent's tool reads a tab's login).
                 "cookies",
+                # Opening tabs in a named container.
+                "contextualIdentities",
             ])
             manifest["host_permissions"] = ["<all_urls>"]
             manifest["optional_permissions"] = ["proxy"]

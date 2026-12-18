@@ -231,6 +231,8 @@ pub(crate) async fn remote_tabs(conn: &Conn) -> R<(Value, Value, Value)> {
 
 pub(crate) struct TabOpenOptions<'a> {
     pub group: Option<&'a str>,
+    /// A Firefox container, by name or cookieStoreId.
+    pub container: Option<&'a str>,
     pub background: bool,
 }
 
@@ -300,7 +302,7 @@ pub(crate) async fn new_remote_tab(
         let path = c.api(daemon, &format!("/extension/nodes/{}/command", browser.id));
         let reply = c
             .call(c.req(Method::POST, &path).json(&json!({
-                "tab": tab, "action": "open-tab", "params": { "url": target.unwrap_or("about:blank"), "tab_group": options.group, "activate": !options.background },
+                "tab": tab, "action": "open-tab", "params": { "url": target.unwrap_or("about:blank"), "tab_group": options.group, "container": options.container, "activate": !options.background },
             })))
             .await?;
         let tab = reply["result"]["tab"].as_u64().ok_or_else(|| {
@@ -317,6 +319,12 @@ pub(crate) async fn new_remote_tab(
         return fail(
             2,
             "--tab-group requires a local or extension-backed browser",
+        );
+    }
+    if options.container.is_some() {
+        return fail(
+            2,
+            "--container requires a local or extension-backed Firefox",
         );
     }
     let (node, id) = if let Some(session) = session {

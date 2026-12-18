@@ -55,10 +55,11 @@ async function shareEverything() {
   if (!chromium) for (const [id, grant] of shared) if (grant.control && !grant.paused) void hookPasskeys(id).catch(() => hooked.delete(id));
   publishSoon();
 }
-async function openTab({url, tab_group: group, agent, activate}, windowId) {
+async function openTab({url, tab_group: group, container, agent, activate}, windowId) {
   if (url !== 'about:blank' && !safeURL(url)) throw new ShimError('Local services and daemon pages cannot be opened remotely.');
+  const cookieStoreId = await containerStore(container);
   // Place the tab first, so a failed group operation leaves focus alone.
-  const created = await api.tabs.create({url, active: false, ...(windowId ? {windowId} : {})});
+  const created = await api.tabs.create({url, active: false, ...(windowId ? {windowId} : {}), ...(cookieStoreId ? {cookieStoreId} : {})});
   await applyNamedTabGroup(created, group);
   shared.set(created.id, {origin: null, control: true, paused: true});
   if (agent === true) await claimAgentTab(created.id);
@@ -142,6 +143,29 @@ async function placeInNamedTabGroup(tab, name) {
   }
 }
 globalThis.applyNamedTabGroup = applyNamedTabGroup;
+// Firefox containers (contextual identities): a name (exact, else case-insensitive)
+// or a cookieStoreId such as `firefox-container-3`. Chromium has no containers.
+async function containerStore(container) {
+  if (container == null) return null;
+  if (typeof container !== 'string' || !container.trim() || container.length > 256) throw new ShimError('Invalid container name.');
+  if (!api.contextualIdentities) throw new ShimError('This browser has no containers (Firefox only).');
+  let identities;
+  try {
+    identities = await api.contextualIdentities.query({});
+  } catch {
+    throw new ShimError('Containers are turned off in this browser (privacy.userContext.enabled).');
+  }
+  const wanted = container.trim();
+  const exact = identities.find(c => c.cookieStoreId === wanted) || identities.find(c => c.name === wanted);
+  const folded = identities.filter(c => c.name.toLowerCase() === wanted.toLowerCase());
+  const found = exact || (folded.length === 1 ? folded[0] : null);
+  if (!found) {
+    const names = identities.map(c => c.name).join(', ');
+    throw new ShimError(`No container named "${wanted}"${names ? ` (available: ${names})` : ' (this browser has none)'}.`);
+  }
+  return found.cookieStoreId;
+}
+globalThis.containerStore = containerStore;
 let groupChain = Promise.resolve();
 function groupAgentTab(id) {
   if (!sharing.agentGroup || !groupsSupported()) return;

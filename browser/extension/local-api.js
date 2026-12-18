@@ -151,7 +151,8 @@ globalThis.localApi = (() => {
         }
       } else if (message.action === 'open' || message.action === 'open-tab') {
         if (message.url !== 'about:blank' && !/^https?:\/\//i.test(message.url || '')) throw new Error('Only http and https URLs open.');
-        const tab = await ext.tabs.create({url: message.url, active: message.background !== true});
+        const cookieStoreId = await globalThis.containerStore(message.container);
+        const tab = await ext.tabs.create({url: message.url, active: message.background !== true, ...(cookieStoreId ? {cookieStoreId} : {})});
         if (message.action === 'open-tab') await globalThis.applyNamedTabGroup(tab, message.tab_group);
         if (message.background !== true && ext.windows && tab.windowId !== undefined) {
           await ext.windows.update(tab.windowId, {focused: true});
