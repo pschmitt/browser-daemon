@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.24.1] - 2026-12-18
+
 ### Added
 
 * Firefox containers: `tabs new --container NAME` and `tabs open --container NAME`,
