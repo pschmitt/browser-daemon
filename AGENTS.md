@@ -14,6 +14,12 @@ release instructions below.
   container image changes.
 - Use the narrowest relevant checks for changes in Python, Nix, or the
   Home Assistant integration; follow that component's README and CI workflow.
+- After any change of a git dependency in `Cargo.toml`/`Cargo.lock` (Renovate
+  bumps the `console` rev without the hash), run
+  `tools/update-cargo-output-hashes.sh`: it rewrites `nix/cargo-output-hashes.nix`.
+  Without a hash per git source crane calls `builtins.fetchGit` during
+  evaluation, which restricted evaluation (the Circus jobsets of nixos-config)
+  refuses, and `nix/package.nix` fails the evaluation naming the missing source.
 - Before changing CI, check for a reusable workflow or action in
   [ci-workflows](https://github.com/pschmitt/ci-workflows) and preserve the
   caller's existing behavior and check coverage.

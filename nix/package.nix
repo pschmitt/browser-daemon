@@ -21,16 +21,29 @@ let
       (builtins.readFile file);
   normalized = file: builtins.toFile (baseNameOf file) (normalizedContents file);
   depsLock = normalized ../Cargo.lock;
+  # Hashes of the git dependencies (tools/update-cargo-output-hashes.sh). A git
+  # source without one makes crane call builtins.fetchGit during evaluation,
+  # which restricted evaluation (Circus) refuses, so fail here, naming it.
+  outputHashes = import ./cargo-output-hashes.nix;
+  gitSources = lib.unique (
+    lib.filter (lib.hasPrefix "git+") (map (p: p.source or "") (lib.importTOML ../Cargo.lock).package)
+  );
+  missingHashes = lib.filter (source: !(outputHashes ? ${source})) gitSources;
   common = {
     pname = "browser-daemon";
     inherit version src;
     strictDeps = true;
     # Vendored crates don't depend on the package's version: shared by both builds.
-    cargoVendorDir = craneLib.vendorCargoDeps {
-      cargoLockContents = normalizedContents ../Cargo.lock;
-      outputHashes."git+https://github.com/pschmitt/console?rev=6a48657b720e7e77cce2c752194290b1333d6125#6a48657b720e7e77cce2c752194290b1333d6125" =
-        "sha256-4263DdoqPN0VEUIwM/9+qc+HOcjjPfro9TxOJccDyTU=";
-    };
+    cargoVendorDir =
+      assert lib.assertMsg (missingHashes == [ ]) ''
+        nix/cargo-output-hashes.nix has no hash for these Cargo.lock sources:
+          ${lib.concatStringsSep "\n  " missingHashes}
+        Run tools/update-cargo-output-hashes.sh.
+      '';
+      craneLib.vendorCargoDeps {
+        cargoLockContents = normalizedContents ../Cargo.lock;
+        inherit outputHashes;
+      };
     cargoExtraArgs = "--locked";
   };
   # Only the normalized manifests (eval-time files) and a stub main, unlike crane's
