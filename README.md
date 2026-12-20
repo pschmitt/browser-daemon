@@ -122,6 +122,7 @@ live view.
 | [Local tab API](docs/local-api.md) | Your own browsers' tabs for local scripts, with tokens: `browser-daemon tabs` |
 | [MCP server](docs/mcp.md) | Browsers for AI agents, `browser_fill_secret` |
 | [Behaviour worth knowing](docs/behaviour.md) | Profiles, recording, relay, peers |
+| [Related work and ideas](docs/related-work.md) | Trawl, Camoucat, CAPTCHA solving and other candidates |
 | [Browser extension](browser/README.md) | Sharing a desktop browser |
 | [Changelog](CHANGELOG.md) | |
 
