@@ -43,7 +43,7 @@ openidconnect = { version = "4", default-features = false, features = ["reqwest"
 
 [dev-dependencies]
 p256 = { version = "0.14", features = ["ecdsa"] }
-rsa = { version = "0.9", features = ["sha2"] }
+rsa = { version = "0.10", features = ["sha2"] }
 
 [profile.release]
 lto = "thin"
