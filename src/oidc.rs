@@ -911,11 +911,12 @@ mod flow {
                     let sig: p256::ecdsa::Signature = k.sign(input.as_bytes());
                     sig.to_bytes().to_vec()
                 }
-                Key::Rs(k) => k
-                    .sign_with_default_rng(input.as_bytes())
-                    .unwrap()
-                    .to_bytes()
-                    .to_vec(),
+                Key::Rs(k) => {
+                    use rsa::signature::SignatureEncoding;
+                    use rsa::signature::Signer;
+                    let sig: rsa::pkcs1v15::Signature = k.sign(input.as_bytes());
+                    sig.to_bytes().to_vec()
+                }
             }
         }
 
@@ -990,7 +991,6 @@ mod flow {
 
     async fn fake_provider(alg: Alg) -> Arc<Fake> {
         use p256::elliptic_curve::Generate as _;
-        use rsa::Generate as _;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let issuer = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
         let key = match alg {
