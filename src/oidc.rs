@@ -911,10 +911,11 @@ mod flow {
                     let sig: p256::ecdsa::Signature = k.sign(input.as_bytes());
                     sig.to_bytes().to_vec()
                 }
-                Key::Rs(k) => {
-                    use rsa::signature::{SignatureEncoding, Signer};
-                    k.sign(input.as_bytes()).to_bytes().to_vec()
-                }
+                Key::Rs(k) => k
+                    .sign_with_default_rng(input.as_bytes())
+                    .unwrap()
+                    .to_bytes()
+                    .to_vec(),
             }
         }
 
@@ -946,10 +947,10 @@ mod flow {
                     use rsa::signature::Keypair;
                     use rsa::traits::PublicKeyParts;
                     let verifying = k.verifying_key();
-                    let public: &rsa::RsaPublicKey = verifying.as_ref();
+                    let public: &rsa::PublicKey = verifying.as_ref();
                     json!({"keys": [{
                         "kty": "RSA", "use": "sig", "alg": "RS256", "kid": "k1",
-                        "n": b64(public.n().to_bytes_be()), "e": b64(public.e().to_bytes_be()),
+                        "n": b64(public.n_bytes()), "e": b64(public.e_bytes()),
                     }]})
                 }
             }
@@ -988,14 +989,15 @@ mod flow {
     }
 
     async fn fake_provider(alg: Alg) -> Arc<Fake> {
-        use p256::elliptic_curve::Generate;
+        use p256::elliptic_curve::Generate as _;
+        use rsa::Generate as _;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let issuer = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
         let key = match alg {
             Alg::Es256 => Key::Es(p256::ecdsa::SigningKey::generate()),
-            Alg::Rs256 => Key::Rs(Box::new(rsa::pkcs1v15::SigningKey::new(
-                rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap(),
-            ))),
+            Alg::Rs256 => Key::Rs(Box::new(
+                rsa::pkcs1v15::SigningKey::<rsa::sha2::Sha256>::generate(),
+            )),
         };
         let fake = Arc::new(Fake {
             issuer: issuer.clone(),
