@@ -907,7 +907,7 @@ mod flow {
         fn sign(&self, input: &str) -> Vec<u8> {
             match &self.key {
                 Key::Es(k) => {
-                    use p256::ecdsa::signature::{SignatureEncoding, Signer};
+                    use p256::ecdsa::signature::Signer;
                     let sig: p256::ecdsa::Signature = k.sign(input.as_bytes());
                     sig.to_bytes().to_vec()
                 }
@@ -935,7 +935,8 @@ mod flow {
         fn jwks(&self) -> Value {
             match &self.key {
                 Key::Es(k) => {
-                    let bytes = k.verifying_key().to_sec1_point(false).as_ref();
+                    let point = k.verifying_key().to_sec1_point(false);
+                    let bytes = point.as_ref();
                     json!({"keys": [{
                         "kty": "EC", "crv": "P-256", "use": "sig", "alg": "ES256", "kid": "k1",
                         "x": b64(&bytes[1..33]), "y": b64(&bytes[33..65]),
@@ -987,6 +988,7 @@ mod flow {
     }
 
     async fn fake_provider(alg: Alg) -> Arc<Fake> {
+        use p256::elliptic_curve::Generate;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let issuer = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
         let key = match alg {
