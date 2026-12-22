@@ -3580,7 +3580,7 @@ dependencies = [
 [[package]]
 name = "terminal-graphics"
 version = "0.1.0"
-source = "git+https://github.com/pschmitt/console?rev=ace996c3c654455e18ab7703e6a065c4a5e86fda#ace996c3c654455e18ab7703e6a065c4a5e86fda"
+source = "git+https://github.com/pschmitt/console?rev=176d0393796698eab79e72bce1bfda235d592523#176d0393796698eab79e72bce1bfda235d592523"
 dependencies = [
  "base64 0.23.1",
  "image",
