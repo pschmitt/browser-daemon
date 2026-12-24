@@ -3,6 +3,6 @@
 # calls builtins.fetchGit during evaluation, which restricted evaluation
 # (Circus) refuses. Regenerate with tools/update-cargo-output-hashes.sh.
 {
-  "git+https://github.com/pschmitt/console?rev=c87f4dbd2de301fcaa9840ea69044c70f5b0c6a1#c87f4dbd2de301fcaa9840ea69044c70f5b0c6a1" =
-    "sha256-2gUTZX30k9o3f2ZlKhp/Us0nQV0mgriXkmhFBBetGWg=";
+  "git+https://github.com/pschmitt/console?rev=89efcc1e3cec17da7d88cf7b8dc3bba5a2b37b66#89efcc1e3cec17da7d88cf7b8dc3bba5a2b37b66" =
+    "sha256-XAlpYN+QCFW5CVxnix7u1nnOP01k9JhXe448Agba/iY=";
 }
