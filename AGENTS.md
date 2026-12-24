@@ -17,6 +17,7 @@ release instructions below.
 - After any change of a git dependency in `Cargo.toml`/`Cargo.lock` (Renovate
   bumps the `console` rev without the hash), run
   `tools/update-cargo-output-hashes.sh`: it rewrites `nix/cargo-output-hashes.nix`.
+  On Renovate pull requests `nix-hash-fixup.yaml` does this by itself.
   Without a hash per git source crane calls `builtins.fetchGit` during
   evaluation, which restricted evaluation (the Circus jobsets of nixos-config)
   refuses, and `nix/package.nix` fails the evaluation naming the missing source.
