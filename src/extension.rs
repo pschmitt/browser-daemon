@@ -16,12 +16,15 @@ use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path as FilePath, PathBuf};
-use tokio::sync::{mpsc, oneshot, Semaphore};
+use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
 use crate::{api_error, auth, ApiError, AppState};
 
 const MAX_NODES: usize = 32;
+// Sockets that have not said who they are yet (5 s at most): anyone who reaches
+// this port can open those, so they never take a browser's place.
+const MAX_HANDSHAKES: usize = 256;
 const MAX_TABS: usize = 128;
 const MAX_PENDING: usize = 32;
 const MAX_FRAME: usize = 8 * 1024 * 1024;
@@ -101,8 +104,10 @@ pub async fn config(
 pub struct Broker {
     pairs: Mutex<HashMap<[u8; 32], Pair>>,
     nodes: Mutex<HashMap<Uuid, Arc<Node>>>,
-    // Includes sockets still waiting for their first (authentication) message.
+    // One per connected browser.
     slots: Arc<Semaphore>,
+    // Sockets still waiting for their first (authentication) message.
+    handshakes: Arc<Semaphore>,
     credentials: Mutex<Vec<Remembered>>,
     credential_path: Option<PathBuf>,
     // Offline remembered browsers are forgotten after this long (None: never).
@@ -117,6 +122,7 @@ impl Broker {
             pairs: Mutex::default(),
             nodes: Mutex::default(),
             slots: Arc::new(Semaphore::new(MAX_NODES)),
+            handshakes: Arc::new(Semaphore::new(MAX_HANDSHAKES)),
             credentials: Mutex::default(),
             credential_path: None,
             forget_after: None,
@@ -1002,6 +1008,7 @@ pub async fn command(
     {
         return Err(failure(StatusCode::CONFLICT, CONTAINERS_OUTDATED));
     }
+    let view_only = valid_command(&command, false);
     let response = ask(&node, command.tab, &command.action, command.params).await?;
     // Revocation/expiry wins even when a response was already being delivered.
     if node.deadline.is_some_and(|d| d <= Instant::now())
@@ -1010,14 +1017,22 @@ pub async fn command(
         return Err(failure(StatusCode::GONE, "Browser grant ended"));
     }
     let still_shared = tabless
-        || node.info.lock().unwrap().tabs.iter().any(|t| {
-            t.id == command.tab
-                && (matches!(command.action.as_str(), "screenshot" | "snapshot") || t.control)
-        });
+        || still_allowed(
+            &node.info.lock().unwrap().tabs,
+            command.tab,
+            &command.action,
+            view_only,
+        );
     if !still_shared {
         return Err(failure(StatusCode::FORBIDDEN, "Tab grant ended"));
     }
     Ok(([("cache-control", "no-store")], Json(response)).into_response())
+}
+
+/// Whether an answer may still go out: the tab's grant can have changed while the
+/// browser worked. A closed tab is gone from the list, and its answer has no page data.
+fn still_allowed(tabs: &[Tab], tab: u32, action: &str, view_only: bool) -> bool {
+    action == "close" || tabs.iter().any(|t| t.id == tab && (view_only || t.control))
 }
 
 /// Sends one command to the browser and waits for its answer ({result, error}).
@@ -1269,9 +1284,9 @@ pub async fn connect(
             "An extension origin is required",
         ));
     }
-    let permit = state
+    let handshake = state
         .extensions
-        .slots
+        .handshakes
         .clone()
         .try_acquire_owned()
         .map_err(|_| {
@@ -1284,9 +1299,9 @@ pub async fn connect(
         .max_message_size(MAX_FRAME)
         .max_frame_size(MAX_FRAME)
         .on_upgrade(move |mut ws| async move {
-            let _permit = permit;
             let _ = serve(
                 &state.extensions,
+                handshake,
                 &state.extension_origins,
                 &state.peers,
                 &origin,
@@ -1353,6 +1368,7 @@ impl ProxyOps<'static> {
 
 async fn serve(
     broker: &Arc<Broker>,
+    handshake: OwnedSemaphorePermit,
     extension_origins: &[String],
     peers: &tokio::sync::RwLock<HashMap<String, String>>,
     origin: &str,
@@ -1384,6 +1400,10 @@ async fn serve(
     {
         return Err(());
     }
+    // Taken before the single-use code is spent. Nothing waits between here and
+    // the credential check, so an unknown browser never keeps a slot.
+    let _slot = broker.slots.clone().try_acquire_owned().map_err(|_| ())?;
+    drop(handshake);
     let mut remembered = false;
     let mut new_key = None;
     let (id, lifetime) = if !hello.key.is_empty() {
@@ -1515,13 +1535,17 @@ async fn serve(
     // socket on an unknown message type).
     let mut registered = json!({"type": "registered", "id": id, "expires_at": expires_at, "remembered": remembered, "remember_key": new_key, "origins": origins, "signals": true});
     // The browser's login is its id: its pick is kept on this side under it.
-    struct Forget<'a>(&'a (dyn Fn(&str) + Sync), String);
+    // A newer connection of the same browser has made its own pick already.
+    struct Forget<'a>(&'a (dyn Fn(&str) + Sync), &'a Broker, Uuid, Arc<Node>);
     impl Drop for Forget<'_> {
         fn drop(&mut self) {
-            (self.0)(&self.1);
+            let nodes = self.1.nodes.lock().unwrap();
+            if nodes.get(&self.2).is_none_or(|n| Arc::ptr_eq(n, &self.3)) {
+                (self.0)(&self.2.to_string());
+            }
         }
     }
-    let _forget = Forget(proxy.forget, id.to_string());
+    let _forget = Forget(proxy.forget, broker, id, node.clone());
     if let Some(mut offer) = (proxy.offer)() {
         offer["user"] = json!(id.to_string());
         registered["proxy"] = offer;
@@ -2118,12 +2142,14 @@ mod tests {
                     upgrade.on_upgrade(move |mut ws| async move {
                         let peers = Arc::new(tokio::sync::RwLock::new(HashMap::new()));
                         let _ =
-                            serve(&broker, &[], &peers, &origin, &mut ws, &ProxyOps::none()).await;
+                            serve(&broker, handshake, &[], &peers, &origin, &mut ws, &ops).await;
                         let _ = ws.close().await;
+                let handshake = broker.handshakes.clone().try_acquire_owned().unwrap();
                     })
                 }
             }),
         );
+                        let ops = ProxyOps::none();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -2138,6 +2164,36 @@ mod tests {
         bad.headers_mut()
             .insert("origin", "chrome-extension://wrong".parse().unwrap());
         let (mut wrong, _) = tokio_tungstenite::connect_async(bad).await.unwrap();
+        // Sockets that say nothing take no browser's slot, and a node without a
+        // free slot leaves the code alone.
+        let mut quiet = Vec::new();
+        for _ in 0..MAX_NODES + 1 {
+            let mut idle = format!("ws://{address}/connect")
+                .into_client_request()
+                .unwrap();
+            idle.headers_mut().insert("origin", origin.parse().unwrap());
+            quiet.push(tokio_tungstenite::connect_async(idle).await.unwrap().0);
+        }
+        assert_eq!(broker.slots.available_permits(), MAX_NODES);
+        let full = broker
+            .slots
+            .clone()
+            .try_acquire_many_owned(MAX_NODES as u32)
+            .unwrap();
+        let mut request = format!("ws://{address}/connect")
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert("origin", origin.parse().unwrap());
+        let (mut refused, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+        refused
+            .send(Wire::Text(hello.clone().into()))
+            .await
+            .unwrap();
+        assert!(receive_json(&mut refused).await.is_none());
+        assert_eq!(broker.pairs.lock().unwrap().len(), 1);
+        drop(full);
         wrong.send(Wire::Text(hello.clone().into())).await.unwrap();
         assert!(receive_json(&mut wrong).await.is_none());
         assert_eq!(broker.pairs.lock().unwrap().len(), 1);
@@ -2161,6 +2217,7 @@ mod tests {
         ws.send(Wire::Text(json!({"type": "tabs", "tabs": [{"id": 7, "title": "Example", "url": "https://example.org/", "control": false}]}).to_string().into())).await.unwrap();
         ws.send(Wire::Text(json!({"type": "heartbeat"}).to_string().into()))
             .await
+        assert_eq!(broker.slots.available_permits(), MAX_NODES - 1);
             .unwrap();
         assert_eq!(receive_json(&mut ws).await.unwrap()["type"], "heartbeat");
         let id = Uuid::parse_str(registered["id"].as_str().unwrap()).unwrap();
@@ -2246,6 +2303,106 @@ mod tests {
         let now = auth::now();
         let record = |last_seen| Remembered {
             id: Uuid::new_v4(),
+    #[tokio::test]
+    async fn a_replaced_connection_keeps_the_new_ones_proxy_choice() {
+        use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message as Wire};
+        let origin = "chrome-extension://abcdefghijklmnop";
+        let key = "a".repeat(64);
+        let broker = Arc::new(Broker::new());
+        broker.credentials.lock().unwrap().push(Remembered {
+            id: Uuid::new_v4(),
+            origin: origin.into(),
+            name: "laptop".into(),
+            browser: "chromium".into(),
+            key_digest: key_digest(&key),
+            last_seen: auth::now(),
+        });
+        let forgotten = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ended = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let shared = (broker.clone(), forgotten.clone(), ended.clone());
+        let app = axum::Router::new().route(
+            "/connect",
+            axum::routing::get(move |upgrade: WebSocketUpgrade| {
+                let (broker, forgotten, ended) = shared.clone();
+                async move {
+                    upgrade.on_upgrade(move |mut ws| async move {
+                        let peers = tokio::sync::RwLock::new(HashMap::new());
+                        let handshake = broker.handshakes.clone().try_acquire_owned().unwrap();
+                        let ops = ProxyOps {
+                            forget: &|_| {
+                                forgotten.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            },
+                            ..ProxyOps::none()
+                        };
+                        let _ = serve(&broker, handshake, &[], &peers, origin, &mut ws, &ops).await;
+                        ended.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    })
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let hello = json!({"key": key, "name": "laptop", "browser": "chromium"}).to_string();
+        let mut sockets = Vec::new();
+        for _ in 0..2 {
+            let request = format!("ws://{address}/connect")
+                .into_client_request()
+                .unwrap();
+            let (mut ws, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+            ws.send(Wire::Text(hello.clone().into())).await.unwrap();
+            assert_eq!(receive_json(&mut ws).await.unwrap()["type"], "registered");
+            sockets.push(ws);
+        }
+        let wait = |count: usize| {
+            let ended = ended.clone();
+            async move {
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while ended.load(std::sync::atomic::Ordering::SeqCst) < count {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
+        };
+        // The second connection ended the first one, whose exit changes nothing.
+        wait(1).await;
+        assert_eq!(forgotten.load(std::sync::atomic::Ordering::SeqCst), 0);
+        sockets.pop().unwrap().close(None).await.unwrap();
+        wait(2).await;
+        assert_eq!(forgotten.load(std::sync::atomic::Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[test]
+    fn answers_go_out_while_the_grant_covers_them() {
+        let tabs: Vec<Tab> = serde_json::from_value(json!([
+            {"id": 1, "title": "", "url": "https://example.org/", "control": false},
+            {"id": 2, "title": "", "url": "https://example.org/", "control": true},
+        ]))
+        .unwrap();
+        for (action, params) in [
+            ("screenshot", json!({})),
+            ("snapshot", json!({})),
+            ("pdf", json!({})),
+            ("content", json!({"kind": "text"})),
+        ] {
+            let command: Command =
+                serde_json::from_value(json!({"tab": 1, "action": action, "params": params}))
+                    .unwrap();
+            let view_only = valid_command(&command, false);
+            assert!(still_allowed(&tabs, 1, action, view_only), "{action}");
+            assert!(!still_allowed(&tabs, 3, action, view_only), "{action}");
+        }
+        assert!(!still_allowed(&tabs, 1, "evaluate", false));
+        assert!(still_allowed(&tabs, 2, "evaluate", false));
+        // The tab is gone by the time its close is answered.
+        assert!(still_allowed(&tabs, 3, "close", false));
+    }
+
             origin: "chrome-extension://abc".into(),
             name: "laptop".into(),
             browser: "chromium".into(),
