@@ -168,11 +168,6 @@ login:
       description: Node running the session.
       selector:
         text:
-    node:
-      name: Node
-      description: Node where the session is running.
-      selector:
-        text:
 
 open_tab:
   name: Open Tab
