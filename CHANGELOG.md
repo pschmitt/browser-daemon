@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-29
+
 ### Fixed
 
 * Live view: the passkey prompt offers only the vault's passkeys the site accepts
