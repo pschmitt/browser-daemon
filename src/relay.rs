@@ -684,6 +684,24 @@ fn invalid(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
 }
 
+/// A port for a test to listen on. Each is given out once, and from below the range
+/// the system picks from: no other test gets it in the meantime. Never listened on
+/// here, nor to be used again after a listener: a process that another test starts
+/// just then holds a copy of the socket until its exec.
+#[cfg(test)]
+pub(crate) fn unused_port() -> u16 {
+    use std::sync::atomic::{AtomicU16, Ordering};
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    loop {
+        // Test runs at the same time start at different places.
+        let n = (std::process::id() as u16).wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed));
+        let port = 20_000 + n % 12_000;
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+            return port;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

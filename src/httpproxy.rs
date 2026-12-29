@@ -423,11 +423,6 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    async fn free_port() -> u16 {
-        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        l.local_addr().unwrap().port()
-    }
-
     async fn echo_server() -> u16 {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = l.local_addr().unwrap().port();
@@ -465,7 +460,7 @@ mod tests {
     }
 
     async fn listener(password: Option<&str>, own: Vec<Proxy>, policy: Policy) -> u16 {
-        let port = free_port().await;
+        let port = relay::unused_port();
         let config = Config {
             listen: ([127, 0, 0, 1], port).into(),
             allow: vec![],
@@ -562,7 +557,7 @@ mod tests {
     async fn the_user_picks_a_proxy_and_an_unknown_one_never_goes_direct() {
         let echo = echo_server().await;
         // A SOCKS5 egress stands in for a peer.
-        let socks = free_port().await;
+        let socks = relay::unused_port();
         egress::start(
             egress::Config {
                 listen: ([127, 0, 0, 1], socks).into(),
@@ -593,7 +588,7 @@ mod tests {
     #[tokio::test]
     async fn an_id_with_a_colon_works_encoded_or_not() {
         let echo = echo_server().await;
-        let socks = free_port().await;
+        let socks = relay::unused_port();
         egress::start(
             egress::Config {
                 listen: ([127, 0, 0, 1], socks).into(),
@@ -621,7 +616,7 @@ mod tests {
     #[tokio::test]
     async fn a_browsers_choice_lives_on_the_daemon_not_in_its_login() {
         let echo = echo_server().await;
-        let port = free_port().await;
+        let port = relay::unused_port();
         let choices = Choices::default();
         let config = Config {
             listen: ([127, 0, 0, 1], port).into(),
@@ -682,7 +677,7 @@ mod tests {
     #[tokio::test]
     async fn a_socks_client_names_its_proxy_in_the_user_for_each_connection() {
         let echo = echo_server().await;
-        let socks = free_port().await;
+        let socks = relay::unused_port();
         egress::start(
             egress::Config {
                 listen: ([127, 0, 0, 1], socks).into(),

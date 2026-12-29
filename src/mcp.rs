@@ -5262,12 +5262,22 @@ done
         let outside = tmp.path().join("outside");
         std::fs::write(&outside, "x").unwrap();
         std::os::unix::fs::symlink(&outside, dir.join("login-held-link.txt")).unwrap();
-        sweep_private(&dir);
+        // A process that another test starts holds a copy of every lock until its exec.
+        let sweep_until_gone = |path: &Path| {
+            for _ in 0..100 {
+                sweep_private(&dir);
+                if !path.exists() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            panic!("{} is still there", path.display());
+        };
+        sweep_until_gone(&killed);
+        sweep_until_gone(&old);
         assert!(living.exists() && recent.exists() && other.exists() && outside.exists());
-        assert!(!killed.exists() && !old.exists());
         drop(held);
-        sweep_private(&dir);
-        assert!(!living.exists());
+        sweep_until_gone(&living);
         // No directory yet: nothing to do.
         sweep_private(&tmp.path().join("none"));
     }

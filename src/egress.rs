@@ -250,11 +250,6 @@ mod tests {
         port
     }
 
-    async fn free_port() -> u16 {
-        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        l.local_addr().unwrap().port()
-    }
-
     /// Logs in (or not) and asks for `127.0.0.1:port`; returns the reply code.
     async fn connect_via(
         listen: u16,
@@ -310,17 +305,20 @@ mod tests {
     #[tokio::test]
     async fn serves_logged_in_clients_from_allowed_networks_only() {
         let echo = echo_server().await;
-        let listen = free_port().await;
-        let config = |allow: Vec<Network>| Config {
+        let listen = relay::unused_port();
+        let config = |listen: u16, allow: Vec<Network>| Config {
             listen: format!("127.0.0.1:{listen}").parse().unwrap(),
             allow,
             credentials: vec![("node".into(), "s3cret".into())],
         };
 
         // Loopback targets are for tests only: a permissive policy.
-        let task = start(config(vec![net("127.0.0.0/8")]), Policy::permissive())
-            .await
-            .unwrap();
+        let task = start(
+            config(listen, vec![net("127.0.0.0/8")]),
+            Policy::permissive(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             connect_via(listen, Some(("node", "s3cret")), echo)
                 .await
@@ -342,12 +340,15 @@ mod tests {
         // No login offered: refused.
         assert_eq!(connect_via(listen, None, echo).await.unwrap(), 0xff);
         task.abort();
-        let _ = task.await;
 
         // Outside the allowed networks: dropped before the handshake.
-        let task = start(config(vec![net("10.0.0.0/8")]), Policy::permissive())
-            .await
-            .unwrap();
+        let listen = relay::unused_port();
+        let task = start(
+            config(listen, vec![net("10.0.0.0/8")]),
+            Policy::permissive(),
+        )
+        .await
+        .unwrap();
         assert!(connect_via(listen, Some(("node", "s3cret")), echo)
             .await
             .is_err());
@@ -357,7 +358,7 @@ mod tests {
     #[tokio::test]
     async fn a_relay_logs_in_to_a_node_through_its_proxy_url() {
         let echo = echo_server().await;
-        let listen = free_port().await;
+        let listen = relay::unused_port();
         let serve = |login: Vec<(String, String)>| Config {
             listen: format!("127.0.0.1:{listen}").parse().unwrap(),
             allow: vec![],
@@ -393,7 +394,7 @@ mod tests {
     #[tokio::test]
     async fn a_strict_listener_refuses_this_machine() {
         let echo = echo_server().await;
-        let listen = free_port().await;
+        let listen = relay::unused_port();
         let task = start(
             Config {
                 listen: format!("127.0.0.1:{listen}").parse().unwrap(),
