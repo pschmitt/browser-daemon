@@ -1411,6 +1411,60 @@ test('a frame decoded after a tab switch cannot replace the selected picture', a
   assert.deepEqual(rendered, ['selected']);
 });
 
+test('a slow device skips to the next keyframe and does not restart the stream over and over', async () => {
+  const html = readFileSync(new URL('../handoff.html', import.meta.url), 'utf8');
+  const start = html.indexOf('const video = {');
+  const end = html.indexOf('function drawVideoFrame', start);
+  assert.ok(start >= 0 && end > start);
+  let now = 0;
+  const sockets = [], decoded = [];
+  let queue = 0;
+  class VideoDecoder {
+    state = 'unconfigured';
+    get decodeQueueSize() { return queue; }
+    configure() { this.state = 'configured'; }
+    decode(chunk) { decoded.push(chunk.type); }
+    close() { this.state = 'closed'; }
+  }
+  const drv = {evaluate: async () => [800, 600, 87, true], setVideo: async () => {}};
+  const context = vm.createContext({
+    performance: {now: () => now}, console, URLSearchParams, Uint8Array, VideoDecoder,
+    EncodedVideoChunk: class { constructor(init) { Object.assign(this, init); } },
+    WebSocket: class { constructor() { sockets.push(this); } close() {} },
+    CdpDriver: class {}, VIEW_SIZE: '[]', chromeHeight: () => 87, fitLayout: false, applied: null,
+    location: {protocol: 'https:', host: 'x.test'}, drv, pageId: 'p', target: {id: 'p', sessionId: 's'},
+  });
+  vm.runInContext(html.slice(start, end), context);
+  const settle = () => new Promise(resolve => { setImmediate(resolve); });
+  const send = key => sockets.at(-1).onmessage({data: new Uint8Array([key ? 1 : 0, 9]).buffer});
+  await context.startVideo();
+  send(true);
+  send(false);
+  assert.deepEqual(decoded, ['key', 'delta']);
+  // Behind: this frame and the ones that build on it are skipped, also once it caught up.
+  queue = 4;
+  send(false);
+  queue = 0;
+  now += 100;
+  send(false);
+  assert.deepEqual(decoded, ['key', 'delta']);
+  send(true);
+  send(false);
+  assert.deepEqual(decoded, ['key', 'delta', 'key', 'delta']);
+  assert.equal(sockets.length, 1);
+  // Always behind for a minute, with a keyframe only from a fresh encoder.
+  for (let i = 0; i < 600; i++) {
+    const before = sockets.length;
+    queue = 4;
+    send(false);
+    now += 100;
+    await settle();
+    if (sockets.length > before) send(true);
+  }
+  assert.ok(sockets.length > 1, 'restarts for a keyframe');
+  assert.ok(sockets.length <= 7, `restarts at most every 10 s, got ${sockets.length - 1} in a minute`);
+});
+
 test('the live view leaves what the AI agent caused to the agent', async () => {
   const html = readFileSync(new URL('../handoff.html', import.meta.url), 'utf8');
   const start = html.indexOf('const PERSON_WINDOW');
