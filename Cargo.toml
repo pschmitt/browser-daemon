@@ -8,7 +8,7 @@ description = "Native headless/headful browser daemon for NixOS with CDP multipl
 license = "GPL-3.0-only"
 
 [dependencies]
-terminal-graphics = { git = "https://github.com/pschmitt/console", rev = "4f3cda74325ee8b452c59df97e1ffe8d52b68ebe", features = ["raster"] }
+terminal-graphics = { git = "https://github.com/pschmitt/console", rev = "4055623850bcde6b9d8b9391ffb169f4a663b953", features = ["raster"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "io-std", "net", "process", "signal", "sync", "time"] }
 axum = { version = "0.8", features = ["ws"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
