@@ -194,6 +194,8 @@ struct Child {
     tools: std::sync::Mutex<Vec<Value>>,
     target: Target,
     used: AtomicBool,
+    /// Its output is still read. Cleared (with `pending` locked) when it ends.
+    alive: AtomicBool,
 }
 
 fn profile_warning(ov: &MeshOverview, target: &Target, min_clients: usize) -> Option<String> {
@@ -231,7 +233,14 @@ impl Child {
     async fn request(&self, method: &str, params: Value, wait: Duration) -> Rpc {
         let id = self.next.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(id, tx);
+        {
+            let mut pending = self.pending.lock().await;
+            // Nobody would answer any more.
+            if !self.is_alive() {
+                return Err((-32000, "The browser tools stopped".into()));
+            }
+            pending.insert(id, tx);
+        }
         let sent = self
             .write(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
             .await;
@@ -252,6 +261,10 @@ impl Child {
                 Err((-32000, "The browser tools stopped or took too long".into()))
             }
         }
+    }
+
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::SeqCst)
     }
 
     async fn stop(&self) {
@@ -301,6 +314,8 @@ struct State {
     /// What the agent's MCP client calls itself (`clientInfo.name` of its initialize).
     client_name: Mutex<String>,
     child: Mutex<Option<Arc<Child>>>,
+    /// Said with the next answer: the browser tools had to be started again.
+    restarted: std::sync::Mutex<Option<String>>,
     stdout: Mutex<tokio::io::Stdout>,
     /// The tool names the client was last given (None before its first tools/list),
     /// to tell it when that changes.
@@ -370,6 +385,7 @@ pub async fn run(args: McpArgs) -> R<()> {
         version: Mutex::new("2025-06-18".into()),
         client_name: Mutex::new(String::new()),
         child: Mutex::new(None),
+        restarted: std::sync::Mutex::new(None),
         stdout: Mutex::new(tokio::io::stdout()),
         listed: std::sync::Mutex::new(None),
         retrying: AtomicBool::new(false),
@@ -1151,6 +1167,14 @@ impl State {
     async fn tools_call(&self, params: Value) -> Rpc {
         let started = std::time::SystemTime::now() - Duration::from_secs(1);
         let mut result = self.tools_call_raw(params).await;
+        if let Ok(Some(content)) = result
+            .as_mut()
+            .map(|r| r.get_mut("content").and_then(Value::as_array_mut))
+        {
+            if let Some(note) = self.restarted.lock().unwrap().take() {
+                content.push(json!({ "type": "text", "text": note }));
+            }
+        }
         // Whatever comes back, results and errors alike, goes through the mask.
         let filled = self.filled.lock().unwrap().clone();
         if !filled.is_empty() {
@@ -2809,19 +2833,44 @@ impl State {
 
     // ----------------------------------------------------------------- child
 
+    /// The browser tools in use. Ones that ended (a crash) are started again on the
+    /// browser they were for, never on another one: a failure leaves the choice as
+    /// it was, for the next call to try again.
     async fn child_or_default(&self) -> Result<Arc<Child>, String> {
-        if let Some(c) = self.child.lock().await.as_ref() {
-            return Ok(c.clone());
-        }
-        let target = self.default_target().await?;
+        let ended = match self.child.lock().await.as_ref() {
+            Some(c) if c.is_alive() => return Ok(c.clone()),
+            c => c.cloned(),
+        };
+        let target = match &ended {
+            Some(c) => c.target.clone(),
+            None => self.default_target().await?,
+        };
         let child = self.spawn_child(&target).await?;
         let mut slot = self.child.lock().await;
-        // Another request may have been quicker.
-        if let Some(c) = slot.as_ref() {
-            child.stop().await;
-            return Ok(c.clone());
+        match (slot.as_ref(), &ended) {
+            // Another request may have been quicker.
+            (Some(c), _) if c.is_alive() => {
+                let c = c.clone();
+                drop(slot);
+                child.stop().await;
+                return Ok(c);
+            }
+            (Some(c), Some(ended)) if Arc::ptr_eq(c, ended) => {
+                *self.restarted.lock().unwrap() = Some(restart_note(&target));
+            }
+            (None, None) => {}
+            // Switched meanwhile, and what it was switched to has ended as well.
+            _ => {
+                drop(slot);
+                child.stop().await;
+                return Err("The browser was switched meanwhile. Try again.".into());
+            }
         }
         *slot = Some(child.clone());
+        drop(slot);
+        if let Some(ended) = ended {
+            ended.stop().await;
+        }
         Ok(child)
     }
 
@@ -2895,6 +2944,7 @@ impl State {
             tools: std::sync::Mutex::new(Vec::new()),
             target: target.clone(),
             used: AtomicBool::new(false),
+            alive: AtomicBool::new(true),
         });
         tokio::spawn(read_child(child.clone(), stdout));
 
@@ -2941,6 +2991,19 @@ impl State {
         }
         Ok(child)
     }
+}
+
+/// What the agent has to know after its browser tools were started again.
+fn restart_note(target: &Target) -> String {
+    format!(
+        "Note: the browser tools had stopped and were started again on {}. {} Element references from earlier snapshots no longer work.",
+        target.describe(),
+        if target.profile.is_some() {
+            "The profile is the same; open your page again if it is gone."
+        } else {
+            "The browser they used may have closed with them: open your page again, and sign in again if needed."
+        }
+    )
 }
 
 // ------------------------------------------------- page scripts and parsing
@@ -4656,7 +4719,11 @@ async fn read_child(child: Arc<Child>, stdout: tokio::process::ChildStdout) {
         }
     }
     // The child ended: whoever still waits gets an error.
-    let waiting: Vec<_> = child.pending.lock().await.drain().collect();
+    let waiting: Vec<_> = {
+        let mut pending = child.pending.lock().await;
+        child.alive.store(false, Ordering::SeqCst);
+        pending.drain().collect()
+    };
     for (_, tx) in waiting {
         let _ =
             tx.send(json!({ "error": { "code": -32000, "message": "The browser tools stopped" } }));
@@ -4676,6 +4743,141 @@ mod tests {
         assert!(super::advance_tool_cursor(&mut seen, "overflow").is_err());
     }
     use super::*;
+
+    /// Stands in for Playwright MCP: logs its endpoint and the notifications it
+    /// gets, ends on `die`, never answers `hang`, answers everything else.
+    const FAKE_MCP: &str = r#"#!/bin/sh
+echo "start $1" >> "$0.log"
+while read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *notifications/*) printf '%s\n' "$line" >> "$0.log" ;;
+    *'"die"'*) exit 0 ;;
+    *'"hang"'*) echo "hang $id" >> "$0.log" ;;
+    *) printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"ok"}]}}\n' "$id" ;;
+  esac
+done
+"#;
+
+    struct Fake {
+        dir: tempfile::TempDir,
+        state: Arc<State>,
+    }
+
+    impl Fake {
+        fn new() -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let cmd = dir.path().join("mcp");
+            std::fs::write(&cmd, FAKE_MCP).unwrap();
+            std::fs::set_permissions(&cmd, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let state = Arc::new(State {
+                http: reqwest::Client::new(),
+                // Nobody listens there: a default browser cannot be had.
+                base: "http://127.0.0.1:1".into(),
+                secret: None,
+                allow: vec![],
+                allow_secrets: vec![],
+                allow_cards: vec![],
+                allow_passkeys: vec![],
+                ask_human_cmd: None,
+                allow_exports: vec![],
+                exports: Default::default(),
+                rbw_api: vec![],
+                rbw_mcp: None,
+                filled: Default::default(),
+                node_secrets: Default::default(),
+                cmd,
+                out_dir: dir.path().join("out"),
+                challenge_wait: 0,
+                human_input: false,
+                allow_share: false,
+                censor_screenshots: false,
+                conversation: None,
+                topic: Default::default(),
+                topic_applied: AtomicBool::new(false),
+                shares: Default::default(),
+                version: Mutex::new("2025-06-18".into()),
+                client_name: Mutex::default(),
+                child: Mutex::new(None),
+                restarted: Default::default(),
+                stdout: Mutex::new(tokio::io::stdout()),
+                listed: Default::default(),
+                retrying: AtomicBool::new(false),
+            });
+            Self { dir, state }
+        }
+
+        /// Uses profile `work` on a node, as browser_use does.
+        async fn with_profile() -> Self {
+            let fake = Self::new();
+            let target = Target {
+                node: "n1".into(),
+                url: "http://127.0.0.1:1".into(),
+                ws_base: "ws://127.0.0.1:1".into(),
+                profile: Some("work".into()),
+                session_id: None,
+            };
+            // A test running at the same time may have forked while the script was
+            // still open for writing ("text file busy").
+            for _ in 0..50 {
+                if let Ok(child) = fake.state.spawn_child(&target).await {
+                    *fake.state.child.lock().await = Some(child);
+                    return fake;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("the fake browser tools did not start");
+        }
+
+        fn log(&self) -> String {
+            std::fs::read_to_string(self.dir.path().join("mcp.log")).unwrap_or_default()
+        }
+
+        async fn call(&self, tool: &str) -> Value {
+            self.state
+                .tools_call(json!({ "name": tool, "arguments": {} }))
+                .await
+                .unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn ended_browser_tools_come_back_on_the_same_profile() {
+        let fake = Fake::with_profile().await;
+        assert_eq!(fake.call("x").await["content"][0]["text"], "ok");
+        // The call that ends them fails; it is not repeated by itself.
+        assert_eq!(fake.call("die").await["isError"], true);
+        let after = fake.call("x").await;
+        assert_eq!(after["content"][0]["text"], "ok");
+        let note = after["content"].as_array().unwrap().last().unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(note.contains("started again on profile work on n1"), "{note}");
+        // Said once.
+        assert!(!fake.call("x").await.to_string().contains("started again"));
+        let log = fake.log();
+        let starts: Vec<&str> = log.lines().filter(|l| l.starts_with("start ")).collect();
+        assert_eq!(
+            starts,
+            ["start ws://127.0.0.1:1/chromium?profile=work"; 2],
+            "one restart, same browser"
+        );
+    }
+
+    #[tokio::test]
+    async fn browser_tools_that_cannot_come_back_keep_the_choice() {
+        let fake = Fake::with_profile().await;
+        fake.call("die").await;
+        let cmd = fake.dir.path().join("mcp");
+        std::fs::rename(&cmd, fake.dir.path().join("away")).unwrap();
+        assert_eq!(fake.call("x").await["isError"], true);
+        let kept = fake.state.child.lock().await.as_ref().unwrap().clone();
+        assert_eq!(kept.target.profile.as_deref(), Some("work"));
+        std::fs::rename(fake.dir.path().join("away"), &cmd).unwrap();
+        assert_eq!(fake.call("x").await["content"][0]["text"], "ok");
+    }
 
     #[test]
     fn a_page_session_is_only_named_when_unique() {
