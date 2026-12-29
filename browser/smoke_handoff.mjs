@@ -234,9 +234,11 @@ try {
   assert.ok(ext?.toolbar && ext.passkey, 'the rbw extension is listed');
   const extPage = await fetch(`${base}${ext.base}${ext.passkey.entry}`);
   assert.match(extPage.headers.get('content-security-policy'), /sandbox allow-scripts;.*connect-src 'none'/);
-  await view.evaluate(`window.__savedPasskeyAgent = passkeyAgent; window.__passkeyEntry = null; passkeyAgent = async (_rp, find, _note, entry) => { if (find) return [{id:'personal',name:'Example',user:'alice'}, {id:'work',name:'Example Work',user:'alice-work'}]; window.__passkeyEntry = entry; return {}; }; void askPasskey({rpId:'example.org',challenge:'AQID',allow:[]}); true`);
+  await view.evaluate(`window.__savedPasskeyAgent = passkeyAgent; window.__passkeyEntry = null; passkeyAgent = async (_rp, find, _note, entry, extra) => { if (find) { window.__findAllow = extra.allow; return [{id:'personal',name:'Example',user:'alice'}, {id:'work',name:'Example Work',user:'alice-work'}]; } window.__passkeyEntry = entry; return {}; }; void askPasskey({rpId:'example.org',challenge:'AQID',allow:['Q1JFRA']}); true`);
   const prompt = (expression) => inFrame(view, '/handoff/ext/rbw/passkey.html', expression);
   await until(() => prompt(`document.querySelectorAll('.passkey-choice').length === 2`));
+  // The lookup carries the site's allowCredentials.
+  assert.deepEqual(await view.evaluate(`window.__findAllow`), ['Q1JFRA']);
   // rbw 2.54.0 dropped the prompt's site badge (#approval-origin).
   assert.equal(await prompt(`document.getElementById('approval-title').textContent`), 'Sign in with a passkey');
   await prompt(`[...document.querySelectorAll('.passkey-choice')].find(b => b.textContent.includes('Example Work')).click(); true`);

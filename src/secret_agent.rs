@@ -341,7 +341,7 @@ async fn find(req: &Request, args: &SecretAgentArgs) -> Result<serde_json::Value
     if !args.api.is_empty() {
         return crate::rbw_api::passkeys(&args.api, &req.rp_id)
             .await
-            .map(serde_json::Value::Array);
+            .map(|found| serde_json::Value::Array(accepted(found, &req.allow)));
     }
     let out = tokio::time::timeout(
         RBW_WAIT,
@@ -363,7 +363,38 @@ async fn find(req: &Request, args: &SecretAgentArgs) -> Result<serde_json::Value
             .trim()
             .to_string());
     }
-    serde_json::from_slice(&out.stdout).map_err(|e| format!("Unexpected rbw output: {e}"))
+    let found: Vec<serde_json::Value> =
+        serde_json::from_slice(&out.stdout).map_err(|e| format!("Unexpected rbw output: {e}"))?;
+    Ok(serde_json::Value::Array(accepted(found, &req.allow)))
+}
+
+/// The entries with a passkey the site accepts (`allow`, its `allowCredentials`;
+/// empty: any), each shown with that passkey's user. An entry whose credentials
+/// rbw does not name (before 2.63) stays: signing checks the list anyway.
+fn accepted(found: Vec<serde_json::Value>, allow: &[String]) -> Vec<serde_json::Value> {
+    if allow.is_empty() {
+        return found;
+    }
+    found
+        .into_iter()
+        .filter_map(|mut entry| {
+            let Some(credentials) = entry["credentials"].as_array() else {
+                return Some(entry);
+            };
+            let user = credentials
+                .iter()
+                .find(|c| {
+                    c["id"]
+                        .as_str()
+                        .is_some_and(|id| allow.iter().any(|a| a.trim_end_matches('=') == id))
+                })?
+                .get("user")
+                .cloned()
+                .unwrap_or_default();
+            entry["passkey_user"] = user;
+            Some(entry)
+        })
+        .collect()
 }
 
 async fn unlocked(args: &SecretAgentArgs) -> bool {
@@ -1191,6 +1222,27 @@ mod tests {
             valid_request(&create(Some("00000000-0000-0000-0000-000000000001"), true)).is_err(),
             "both targets"
         );
+    }
+
+    #[test]
+    fn only_passkeys_the_site_accepts_are_offered() {
+        let found = || {
+            vec![
+                serde_json::json!({"id": "a", "passkey_user": "first", "credentials": [
+                    {"id": "AAAA", "user": "first"}, {"id": "BBBB", "user": "second"}]}),
+                serde_json::json!({"id": "b", "passkey_user": "other", "credentials": [
+                    {"id": "CCCC", "user": "other"}]}),
+            ]
+        };
+        assert_eq!(accepted(found(), &[]), found());
+        let one = accepted(found(), &["BBBB".into()]);
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0]["id"], "a");
+        assert_eq!(one[0]["passkey_user"], "second");
+        assert!(accepted(found(), &["DDDD".into()]).is_empty());
+        // An older rbw names no credentials: nothing to filter by.
+        let old = vec![serde_json::json!({"id": "a", "passkey_user": "first"})];
+        assert_eq!(accepted(old.clone(), &["DDDD".into()]), old);
     }
 
     #[test]

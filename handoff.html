@@ -2571,7 +2571,7 @@ async function agentRequest(url, body, onNote = () => {}, signal = null, base = 
 // The passkey extension's prompt says whether to use the vault, and which entry
 // (it looks that up itself, asking this view); signing is then done here.
 async function askPasskey({ rpId, challenge, allow }) {
-  const answer = await extAskPasskey(rpId);
+  const answer = await extAskPasskey(rpId, null, allow);
   // No extension handles passkeys, or "another authenticator": the page goes on
   // the browser's own way.
   if (!answer || answer.device) return true;
@@ -6762,7 +6762,7 @@ async function extRequest(f, m) {
     } else if (m.kind === "favicon") {
       result = await extFavicon(m.url);
     } else if (m.kind === "passkey.find" && f.slot === "passkey" && f.prompt) {
-      result = await passkeyAgent(f.prompt.rpId, true, note, null, {}, ac.signal);
+      result = await passkeyAgent(f.prompt.rpId, true, note, null, { allow: f.prompt.allow }, ac.signal);
     } else if (m.kind === "passkey.logins" && f.slot === "passkey" && f.prompt?.create) {
       // The registration prompt's login picker: the page's site first, or a search
       // of the vault. Metadata only. Unlocking is from the phone, never a typed password.
@@ -6815,7 +6815,8 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape" && extOpen)
 
 // The passkey prompt (a sign-in, or with `create` a registration): {use, entry} once answered (closing it is "no"), or null
 // when no extension asks about passkeys.
-async function extAskPasskey(rpId, create = null) {
+// allow: the credential ids the site accepts, which the prompt's lookup is limited to.
+async function extAskPasskey(rpId, create = null, allow = []) {
   await extLoaded;
   const f = extPasskey;
   if (!f) return null;
@@ -6830,7 +6831,7 @@ async function extAskPasskey(rpId, create = null) {
       if (dlg.open) dlg.close();
       resolve(answer);
     };
-    f.prompt = { id, rpId, done, create: !!create };
+    f.prompt = { id, rpId, allow, done, create: !!create };
     dlg.setAttribute("aria-label", create ? "Create a passkey" : "Sign in with a passkey");
     dlg.showModal();
     f.iframe.focus();

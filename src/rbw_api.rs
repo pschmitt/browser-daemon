@@ -289,6 +289,13 @@ impl Client {
             .map_err(|_| "RBW API request failed")?;
         match response.status() {
             reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::FORBIDDEN => Ok(None),
+            // rbw refuses to guess between several matching passkeys.
+            reqwest::StatusCode::BAD_REQUEST if body["itemId"].is_null() => Err(format!(
+                "rbw refused the request (HTTP 400): most likely several passkeys for {} match \
+                 and the site did not say which account. Enter the username on the page first, \
+                 or have the user pick the account in the live view",
+                body["rpId"].as_str().unwrap_or("the site")
+            )),
             _ => Self::answer(response).await.map(Some),
         }
     }

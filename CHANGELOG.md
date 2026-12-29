@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Fixed
+
+* Live view: the passkey prompt offers only the vault's passkeys the site accepts
+  (its `allowCredentials`), so after entering a username on accounts.google.com
+  only that account is listed. Needs rbw 2.63; with an older one all are listed.
+* An agent's passkey sign-in with several matching passkeys says so instead of
+  "RBW API refused the request (HTTP 400)".
+
 ## [0.24.1] - 2026-12-18
 
 ### Added
