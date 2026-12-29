@@ -27,7 +27,7 @@ from .const import (
     PLATFORMS,
 )
 from .coordinator import BrowserDaemonCoordinator
-from .services import async_setup_services, async_unload_services
+from .services import async_setup_services
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -93,17 +93,10 @@ async def async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Unload a config entry."""
+    """Unload a config entry. The actions stay: async_setup registers them only once."""
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
         hass.data[DOMAIN].pop(entry.entry_id, None)
-
-    # Check if any remaining coordinators
-    has_active_entries = any(
-        isinstance(v, BrowserDaemonCoordinator) for v in hass.data[DOMAIN].values()
-    )
-    if not has_active_entries:
-        await async_unload_services(hass)
 
     return unload_ok
 

@@ -281,10 +281,6 @@ async def test_idle_timeout_service_accepts_zero_and_open_tab_targets_session(se
         {"url": "https://example.test", "session_id": "session", "node": None},
     )
 
-    await services.async_unload_services(hass)
-    assert constants.SERVICE_LOGIN not in hass.services.registered
-    assert constants.SERVICE_SET_IDLE_TIMEOUT not in hass.services.registered
-
 
 @pytest.mark.asyncio
 async def test_login_service_returns_expected_interaction_state(service_context):
@@ -640,3 +636,36 @@ async def test_api_waits_long_for_browsers_and_storage():
     await client.async_clear_profile("work")
     await client.async_vacuum_recordings()
     assert [r["timeout"].total for r in http.requests] == [300, 300, 3600, 3600]
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_entry_is_an_error_and_no_entry_takes_the_first(service_context):
+    hass, coordinator = service_context
+    await services.async_setup_services(hass)
+    open_tab = hass.services.registered[constants.SERVICE_OPEN_TAB]["handler"]
+    data = {"url": "https://example.test", "session_id": "session"}
+
+    with pytest.raises(services.HomeAssistantError, match="gone"):
+        await open_tab(SimpleNamespace(data={**data, "entry_id": "gone"}))
+    assert coordinator.client.calls == []
+    assert await open_tab(SimpleNamespace(data=data)) == {"id": "tab"}
+
+
+@pytest.mark.asyncio
+async def test_actions_survive_the_unload_of_the_last_entry(integration):
+    async def unload_platforms(entry: Any, platforms: Any) -> bool:
+        return True
+
+    hass = SimpleNamespace(
+        data={},
+        services=FakeServices(),
+        config_entries=SimpleNamespace(async_unload_platforms=unload_platforms),
+    )
+    await integration.async_setup(hass, {})
+    registered = set(hass.services.registered)
+    assert constants.SERVICE_RUN in registered
+    hass.data[integration.DOMAIN]["entry"] = integration.BrowserDaemonCoordinator()
+
+    assert await integration.async_unload_entry(hass, SimpleNamespace(entry_id="entry"))
+    assert hass.data[integration.DOMAIN] == {}
+    assert set(hass.services.registered) == registered

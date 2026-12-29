@@ -48,9 +48,11 @@ _LOGGER = logging.getLogger(__name__)
 def _get_coordinator(
     hass: HomeAssistant, entry_id: str | None = None
 ) -> BrowserDaemonCoordinator | None:
-    """Retrieve the coordinator for the specified entry_id or the first available."""
+    """Retrieve the coordinator of the given entry, or the first one without entry_id."""
     domain_data = hass.data.get(DOMAIN, {})
-    if entry_id and entry_id in domain_data:
+    if entry_id:
+        if entry_id not in domain_data:
+            raise HomeAssistantError(f"Browser Daemon entry {entry_id} is not loaded")
         return domain_data[entry_id]
     for val in domain_data.values():
         if isinstance(val, BrowserDaemonCoordinator):
@@ -432,22 +434,3 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         ),
         supports_response=SupportsResponse.OPTIONAL,
     )
-
-
-async def async_unload_services(hass: HomeAssistant) -> None:
-    """Unload Browser Daemon services."""
-    services = [
-        SERVICE_CREATE_SESSION,
-        SERVICE_STOP_SESSION,
-        SERVICE_SET_IDLE_TIMEOUT,
-        SERVICE_LOGIN,
-        SERVICE_OPEN_TAB,
-        SERVICE_CLOSE_TAB,
-        SERVICE_EXPORT_AUTH,
-        SERVICE_TAKE_SCREENSHOT,
-        SERVICE_CLEAR_PROFILE,
-        SERVICE_VACUUM_RECORDINGS,
-        SERVICE_RUN,
-    ]
-    for service in services:
-        hass.services.async_remove(DOMAIN, service)
