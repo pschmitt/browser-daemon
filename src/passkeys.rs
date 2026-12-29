@@ -312,6 +312,22 @@ impl Broker {
         Some(status)
     }
 
+    /// The oldest queued request somebody still waits for, now the agent's. The ones
+    /// that ran out of time while no agent was there are dropped.
+    fn take(&self, now: Instant) -> Option<Request> {
+        let mut tracked = self.tracked.lock().unwrap();
+        let mut queue = self.queue.lock().unwrap();
+        while let Some(req) = queue.pop_front() {
+            if let Some(t) = tracked.get_mut(&req.id) {
+                if now.saturating_duration_since(t.since) <= ANSWER_TIMEOUT {
+                    t.claimed = true;
+                    return Some(req);
+                }
+            }
+        }
+        None
+    }
+
     /// The agent's long poll: the next request, or None after `wait`.
     pub async fn next(&self, wait: Duration, rbw: Option<String>) -> Option<Request> {
         if rbw.is_some() {
@@ -321,11 +337,7 @@ impl Broker {
         loop {
             *self.agent_seen.lock().unwrap() = Some(Instant::now());
             let woken = self.wake.notified();
-            let popped = self.queue.lock().unwrap().pop_front();
-            if let Some(req) = popped {
-                if let Some(t) = self.tracked.lock().unwrap().get_mut(&req.id) {
-                    t.claimed = true;
-                }
+            if let Some(req) = self.take(Instant::now()) {
                 return Some(req);
             }
             let left = deadline.saturating_duration_since(Instant::now());
@@ -557,5 +569,31 @@ mod tests {
             })
         );
         assert_eq!(broker.status(id), Some(Status::Ready { info: None }));
+    }
+
+    #[tokio::test]
+    async fn a_returning_agent_does_not_get_requests_that_ran_out_of_time() {
+        let b = Broker::default();
+        assert!(b.next(Duration::from_millis(1), None).await.is_none());
+        let ask = || {
+            b.start(
+                "p".into(),
+                "x.test".into(),
+                "inject",
+                None,
+                Signing::default(),
+            )
+            .unwrap()
+        };
+        let (old, forgotten) = (ask(), ask());
+        b.tracked.lock().unwrap().remove(&forgotten);
+        let late = Instant::now() + ANSWER_TIMEOUT + Duration::from_secs(1);
+        assert!(b.take(late).is_none());
+        assert!(!b.tracked.lock().unwrap()[&old].claimed);
+        assert!(b.queue.lock().unwrap().is_empty());
+        // One that is still waited for is handed out.
+        let id = ask();
+        assert_eq!(b.take(Instant::now()).unwrap().id, id);
+        assert!(b.tracked.lock().unwrap()[&id].claimed);
     }
 }
