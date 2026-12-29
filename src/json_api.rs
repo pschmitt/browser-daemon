@@ -173,6 +173,51 @@ pub(crate) fn json_err(status: StatusCode, msg: impl ToString) -> ApiError {
     )
 }
 
+/// What `/json/new` is asked for.
+#[derive(Debug, Default, PartialEq)]
+struct NewTab {
+    url: Option<String>,
+    session_id: Option<Uuid>,
+    page: Option<String>,
+    background: bool,
+}
+
+/// The query of `/json/new`: our parameters, or just a URL as DevTools has it. A
+/// malformed `session_id` is an error, not "none given": that would start a browser.
+fn parse_new_tab(raw: &str) -> Result<NewTab, &'static str> {
+    let mut new = NewTab::default();
+    let mut malformed = false;
+    // A bare URL may have a `session_id` of its own.
+    let mut bare_url = false;
+    for (i, (k, v)) in url::form_urlencoded::parse(raw.as_bytes()).enumerate() {
+        match k.as_ref() {
+            "url" => new.url = Some(v.into_owned()),
+            "session_id" => {
+                new.session_id = Uuid::parse_str(&v).ok();
+                malformed = new.session_id.is_none();
+            }
+            "page" => new.page = Some(v.into_owned()),
+            "background" => new.background = v == "true",
+            _ => bare_url |= i == 0,
+        }
+    }
+    if malformed && !bare_url {
+        return Err("Malformed session_id");
+    }
+    if !raw.is_empty()
+        && new.url.is_none()
+        && !raw.starts_with("session_id=")
+        && !raw.starts_with("page=")
+    {
+        let decoded = url::form_urlencoded::parse(raw.as_bytes())
+            .next()
+            .map(|(k, _)| k.into_owned())
+            .unwrap_or_else(|| raw.to_string());
+        new.url = Some(decoded);
+    }
+    Ok(new)
+}
+
 /// Opens a tab. It belongs to the session named by `session_id`, or the one
 /// showing the tab `page`; neither given, a session of its own is started. Never
 /// another session's: that could be somebody's logged-in profile.
@@ -180,30 +225,13 @@ pub(crate) async fn json_new(
     axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
     State(state): State<AppState>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let raw = raw_query.unwrap_or_default();
-    let mut target_url: Option<String> = None;
-    let mut session_id: Option<Uuid> = None;
-    let mut page: Option<String> = None;
-    let mut background = false;
-
-    if !raw.is_empty() {
-        for (k, v) in url::form_urlencoded::parse(raw.as_bytes()) {
-            match k.as_ref() {
-                "url" => target_url = Some(v.into_owned()),
-                "session_id" => session_id = Uuid::parse_str(&v).ok(),
-                "page" => page = Some(v.into_owned()),
-                "background" => background = v == "true",
-                _ => {}
-            }
-        }
-        if target_url.is_none() && !raw.starts_with("session_id=") && !raw.starts_with("page=") {
-            let decoded = url::form_urlencoded::parse(raw.as_bytes())
-                .next()
-                .map(|(k, _)| k.into_owned())
-                .unwrap_or_else(|| raw.clone());
-            target_url = Some(decoded);
-        }
-    }
+    let NewTab {
+        url: target_url,
+        session_id,
+        page,
+        background,
+    } = parse_new_tab(&raw_query.unwrap_or_default())
+        .map_err(|e| json_err(StatusCode::BAD_REQUEST, e))?;
     let target_url = target_url.unwrap_or_else(|| "about:blank".to_string());
 
     let session = if let Some(sid) = session_id {
@@ -466,5 +494,21 @@ mod tests {
             Some(b)
         );
         assert!(resolve_page(&targets, "nope", None).is_err());
+    }
+
+    #[test]
+    fn a_malformed_session_id_is_refused_not_dropped() {
+        let id = Uuid::new_v4();
+        assert!(parse_new_tab("url=https%3A%2F%2Fx.test%2F&session_id=nope").is_err());
+        assert!(parse_new_tab("session_id=").is_err());
+        assert!(parse_new_tab("background=true&session_id=nope").is_err());
+        let new = parse_new_tab(&format!("url=https%3A%2F%2Fx.test%2F&session_id={id}")).unwrap();
+        assert_eq!(new.session_id, Some(id));
+        assert_eq!(new.url.as_deref(), Some("https://x.test/"));
+        assert_eq!(parse_new_tab("").unwrap(), NewTab::default());
+        // DevTools' own form: the URL's parameters are not ours to judge.
+        let bare = parse_new_tab("https://x.test/?a=b&session_id=theirs").unwrap();
+        assert_eq!(bare.session_id, None);
+        assert!(bare.url.unwrap().starts_with("https://x.test/"));
     }
 }
