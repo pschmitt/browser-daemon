@@ -14,12 +14,61 @@ pub struct Starting {
 pub(crate) struct StartingInner {
     pub(crate) count: usize,
     pub(crate) profiles: std::collections::HashSet<Uuid>,
+    /// Profiles whose session is gone from the map while its browser still quits
+    /// (and writes to the profile).
+    pub(crate) stopping: std::collections::HashSet<Uuid>,
 }
 
 impl Starting {
     /// A session of the profile is launching.
     pub fn has_profile(&self, id: Uuid) -> bool {
         self.inner.lock().unwrap().profiles.contains(&id)
+    }
+
+    /// The browser of the profile's last session is still quitting.
+    pub fn is_stopping(&self, id: Uuid) -> bool {
+        self.inner.lock().unwrap().stopping.contains(&id)
+    }
+
+    /// Mark the profile until the guard goes. Called with the session map locked for
+    /// writing, as the session leaves it, so nobody sees the profile free in between.
+    pub(crate) fn stopping(self: &Arc<Self>, id: Uuid) -> Stopping {
+        self.inner.lock().unwrap().stopping.insert(id);
+        Stopping {
+            starting: self.clone(),
+            profile: id,
+        }
+    }
+
+    /// Wait until no browser of the profile is quitting.
+    pub(crate) async fn stopped(&self, id: Uuid) {
+        loop {
+            let done = self.done.notified();
+            tokio::pin!(done);
+            done.as_mut().enable();
+            if !self.is_stopping(id) {
+                return;
+            }
+            done.await;
+        }
+    }
+}
+
+/// A profile whose browser is quitting; over on drop, however the termination ended.
+pub(crate) struct Stopping {
+    starting: Arc<Starting>,
+    profile: Uuid,
+}
+
+impl Drop for Stopping {
+    fn drop(&mut self) {
+        self.starting
+            .inner
+            .lock()
+            .unwrap()
+            .stopping
+            .remove(&self.profile);
+        self.starting.done.notify_waiters();
     }
 }
 
@@ -52,7 +101,7 @@ pub(crate) enum Slot {
 
 /// Claim a slot for a launch, or find the session the profile already has.
 /// A profile another request is launching right now is waited for, then
-/// attached to.
+/// attached to; one whose last browser is still quitting is waited for too.
 pub(crate) async fn reserve_slot(
     sessions: &RwLock<HashMap<Uuid, ManagedSession>>,
     starting: &Arc<Starting>,
@@ -84,7 +133,7 @@ pub(crate) async fn reserve_slot(
                     return Ok(Slot::Attach(Box::new(session.clone())));
                 }
             }
-            if !id.is_some_and(|id| inner.profiles.contains(&id)) {
+            if !id.is_some_and(|id| inner.profiles.contains(&id) || inner.stopping.contains(&id)) {
                 if sessions.len() + inner.count >= max_sessions {
                     warn!(
                         active = sessions.len(),
@@ -110,7 +159,7 @@ pub(crate) async fn reserve_slot(
         if tokio::time::timeout_at(deadline, done).await.is_err() {
             return Err((
                 StatusCode::SERVICE_UNAVAILABLE,
-                "The profile is still starting. Try again.",
+                "The profile is still starting or stopping. Try again.",
             ));
         }
     }
@@ -699,9 +748,12 @@ impl AppState {
         // The flight recorder ends with the session.
         recorder::flight_stop(*id);
 
-        let removed = {
+        // The profile stays taken until its browser is gone.
+        let (removed, stopping) = {
             let mut guard = self.sessions.write().await;
-            guard.remove(id)
+            let removed = guard.remove(id);
+            let profile = removed.as_ref().and_then(|s| s.profile_id);
+            (removed, profile.map(|p| self.starting.stopping(p)))
         };
 
         let _ = fs::remove_dir_all(upload_dir(id)).await;
@@ -727,6 +779,7 @@ impl AppState {
                 terminated = true;
             }
             // The profile is free now: its pool gets the result.
+            drop(stopping);
             if let Some(profile_id) = session.profile_id {
                 tokio::spawn(replication::after_session(self.clone(), profile_id));
             }
@@ -1211,6 +1264,53 @@ mod tests {
         };
         assert_eq!(attached.id, id);
         assert!(!starting.has_profile(profile));
+    }
+
+    #[tokio::test]
+    async fn a_profile_whose_browser_is_quitting_is_not_free() {
+        let sessions = Sessions::default();
+        let (starting, locks) = (
+            Arc::new(Starting::default()),
+            Arc::new(ProfileLocks::default()),
+        );
+        let profile = Uuid::new_v4();
+        let stopping = starting.stopping(profile);
+        assert!(starting.is_stopping(profile));
+        // Another profile is not held up.
+        assert!(matches!(
+            slot(&sessions, &starting, &locks, 8, Some(Uuid::new_v4())).await,
+            Ok(Slot::Reserved(_))
+        ));
+        let launch = {
+            let (sessions, starting, locks) = (sessions.clone(), starting.clone(), locks.clone());
+            tokio::spawn(async move {
+                reserve_slot(&sessions, &starting, &locks, 8, Some(profile)).await
+            })
+        };
+        let waiter = {
+            let starting = starting.clone();
+            tokio::spawn(async move { starting.stopped(profile).await })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!launch.is_finished() && !waiter.is_finished());
+        drop(stopping);
+        assert!(matches!(launch.await.unwrap(), Ok(Slot::Reserved(_))));
+        waiter.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_termination_cut_short_frees_the_profile() {
+        let starting = Arc::new(Starting::default());
+        let profile = Uuid::new_v4();
+        let task = {
+            let stopping = starting.stopping(profile);
+            tokio::spawn(async move {
+                let _stopping = stopping;
+                panic!("the termination fails");
+            })
+        };
+        assert!(task.await.unwrap_err().is_panic());
+        assert!(!starting.is_stopping(profile));
     }
 
     #[tokio::test]

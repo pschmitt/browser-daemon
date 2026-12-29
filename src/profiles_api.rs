@@ -850,16 +850,23 @@ pub(crate) async fn api_delete_profile(
 pub(crate) enum ProfileUse {
     Session(Uuid),
     Starting,
+    /// Its session has ended, but the browser is still quitting.
+    Stopping,
 }
 
 pub(crate) async fn profile_use(state: &AppState, id: Uuid) -> Option<ProfileUse> {
-    if let Some(session) = profile_session(state, id).await {
-        return Some(ProfileUse::Session(session.id));
+    // With the map locked: a launch or a termination changes it before (or as) its
+    // mark goes (or comes), so the profile is never seen free halfway.
+    let sessions = state.sessions.read().await;
+    if let Some(session) = sessions.values().find(|s| s.profile_id == Some(id)) {
+        Some(ProfileUse::Session(session.id))
+    } else if state.starting.has_profile(id) {
+        Some(ProfileUse::Starting)
+    } else if state.starting.is_stopping(id) {
+        Some(ProfileUse::Stopping)
+    } else {
+        None
     }
-    state
-        .starting
-        .has_profile(id)
-        .then_some(ProfileUse::Starting)
 }
 
 /// Make sure no browser holds the profile: refuse while a session uses it,
@@ -879,6 +886,16 @@ pub(crate) async fn release_profile(
                 format!("A session of the profile is starting. Try again to {action}."),
             ))
         }
+        Some(ProfileUse::Stopping) if force => {
+            state.starting.stopped(profile.meta.id).await;
+            return Ok(());
+        }
+        Some(ProfileUse::Stopping) => {
+            return Err(api_error(
+                StatusCode::CONFLICT,
+                format!("A session of the profile is still stopping. Try again to {action}."),
+            ))
+        }
         Some(ProfileUse::Session(id)) => id,
     };
     if !force {
@@ -889,6 +906,8 @@ pub(crate) async fn release_profile(
     }
     info!(profile = %profile.meta.name, session_id = %session, "Force terminating session before {action}");
     state.terminate_session(&session).await;
+    // Somebody else may have been ending it already.
+    state.starting.stopped(profile.meta.id).await;
     Ok(())
 }
 
@@ -947,6 +966,7 @@ pub(crate) async fn api_create_backup(
                     format!("Cannot back up an active profile (in use by session {id})")
                 }
                 ProfileUse::Starting => "Cannot back up a profile that is starting".into(),
+                ProfileUse::Stopping => "Cannot back up a profile that is still stopping".into(),
             },
         ));
     }
@@ -1062,6 +1082,10 @@ pub(crate) async fn ensure_profile_idle(
         Some(ProfileUse::Starting) => Err(api_error(
             StatusCode::CONFLICT,
             format!("Cannot {what} a profile that is starting"),
+        )),
+        Some(ProfileUse::Stopping) => Err(api_error(
+            StatusCode::CONFLICT,
+            format!("Cannot {what} a profile that is still stopping"),
         )),
     }
 }
