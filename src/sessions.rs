@@ -679,7 +679,20 @@ impl AppState {
         Some((rec_id, true))
     }
 
+    /// Ends a session; false when it had no browser (any more). Runs as a task of its
+    /// own: a client that hangs up drops its request's future, and with it the
+    /// browser, which would be killed before its data is on disk.
     pub async fn terminate_session(&self, id: &Uuid) -> bool {
+        let (state, id) = (self.clone(), *id);
+        tokio::spawn(async move { state.terminate_now(&id).await })
+            .await
+            .unwrap_or_else(|e| {
+                error!(session_id = %id, error = %e, "Terminating the session failed");
+                false
+            })
+    }
+
+    async fn terminate_now(&self, id: &Uuid) -> bool {
         if let Some(handle) = self.active_recordings.write().await.remove(id) {
             handle.stop();
         }

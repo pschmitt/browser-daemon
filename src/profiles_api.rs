@@ -173,6 +173,14 @@ pub(crate) async fn api_session_save_as_profile(
 ) -> Result<impl IntoResponse, ApiError> {
     state.check_auth(&headers)?;
     let name = new_profile_name(&req.name)?;
+    detached(save_as_profile(state, id, name)).await
+}
+
+async fn save_as_profile(
+    state: AppState,
+    id: Uuid,
+    name: String,
+) -> Result<Json<serde_json::Value>, ApiError> {
     let session = state
         .sessions
         .read()
