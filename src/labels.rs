@@ -362,6 +362,7 @@ pub async fn inherit_from_profile(state: &AppState, session: &ManagedSession) {
         return;
     }
     let path = sessions_dir(state).join(format!("{}.json", session.id));
+    let _items = ITEMS.lock().await;
     if let Err(e) = write_list(&path, &profile.meta.labels).await {
         warn!(session_id = %session.id, error = %e, "Could not label the session");
     }
@@ -371,6 +372,10 @@ pub async fn inherit_from_profile(state: &AppState, session: &ManagedSession) {
 pub async fn forget_session(state: &AppState, id: Uuid) {
     let _ = fs::remove_file(sessions_dir(state).join(format!("{id}.json"))).await;
 }
+
+/// One change of an item's labels at a time: read, change and write are a unit.
+/// Taken before `profiles_lock`, which the metadata of a profile needs as well.
+static ITEMS: std::sync::LazyLock<Mutex<()>> = std::sync::LazyLock::new(|| Mutex::new(()));
 
 /// Where an item's labels are kept.
 enum Place {
@@ -495,13 +500,23 @@ pub async fn change_item(
     key: &str,
     change: &LabelChange,
 ) -> Result<Vec<String>, ApiError> {
-    let place = place_of(state, kind, key).await?;
-    let before = current(state, &place).await;
-    let after = change
-        .apply(&before)
-        .map_err(|e| api_error(StatusCode::BAD_REQUEST, e))?;
+    let (before, after) = {
+        let _items = ITEMS.lock().await;
+        let _profiles = match kind {
+            Kind::Profile => Some(state.profiles_lock.lock().await),
+            _ => None,
+        };
+        let place = place_of(state, kind, key).await?;
+        let before = current(state, &place).await;
+        let after = change
+            .apply(&before)
+            .map_err(|e| api_error(StatusCode::BAD_REQUEST, e))?;
+        if after != before {
+            store(state, place, after.clone()).await?;
+        }
+        (before, after)
+    };
     if after != before {
-        store(state, place, after.clone()).await?;
         let added: Vec<String> = after
             .iter()
             .filter(|l| !before.contains(l))
@@ -542,6 +557,7 @@ pub async fn items(state: &AppState) -> HashMap<String, Vec<String>> {
 
 /// Take `old` off every item of this node (or put `new` there instead).
 pub async fn cascade(state: &AppState, old: &str, new: Option<&str>) {
+    let _items = ITEMS.lock().await;
     // Sessions and recordings.
     if let Ok(mut dir) = fs::read_dir(sessions_dir(state)).await {
         while let Ok(Some(entry)) = dir.next_entry().await {
