@@ -140,6 +140,9 @@ pub struct BidiHub {
     pending: StdMutex<HashMap<u64, Route>>,
     clients: StdMutex<HashMap<u64, Client>>,
     backend_events: StdMutex<EventRefs>,
+    /// Held while the browser is asked to subscribe: until it agreed, nobody else
+    /// may count on those events.
+    subscribing: Mutex<()>,
     closed: AtomicBool,
     /// Most recently navigated/activated top-level context (used by the recorder).
     last_active: Mutex<Option<String>>,
@@ -206,6 +209,7 @@ impl BidiHub {
             pending: StdMutex::new(HashMap::new()),
             clients: StdMutex::new(HashMap::new()),
             backend_events: StdMutex::new(EventRefs::default()),
+            subscribing: Mutex::new(()),
             closed: AtomicBool::new(false),
             last_active: Mutex::new(None),
             session_id: result["sessionId"].as_str().unwrap_or_default().to_string(),
@@ -233,12 +237,13 @@ impl BidiHub {
         });
 
         // The hub tracks navigation itself to know which tab is "current".
-        hub.ensure_backend_events(&[
-            "browsingContext.contextCreated".to_string(),
-            "browsingContext.navigationStarted".to_string(),
-            "browsingContext.load".to_string(),
-        ])
-        .await;
+        let _ = hub
+            .ensure_backend_events(&[
+                "browsingContext.contextCreated".to_string(),
+                "browsingContext.navigationStarted".to_string(),
+                "browsingContext.load".to_string(),
+            ])
+            .await;
 
         info!(session = %hub.session_id, port, "Firefox BiDi hub connected");
         Ok(hub)
@@ -387,24 +392,31 @@ impl BidiHub {
         self.backend_events.lock().unwrap().release(&events)
     }
 
-    /// Subscribe the browser to events (once, however many want them).
-    async fn ensure_backend_events(&self, events: &[String]) {
+    /// Subscribe the browser to events (once, however many want them). On an error
+    /// none of them is counted: there is nothing to release.
+    async fn ensure_backend_events(&self, events: &[String]) -> Result<(), String> {
+        let _one = self.subscribing.lock().await;
         let fresh = self.backend_events.lock().unwrap().acquire(events);
         if fresh.is_empty() {
-            return;
+            return Ok(());
         }
-        if let Err(e) = self
+        let Err(e) = self
             .call_timeout(
                 "session.subscribe",
                 json!({ "events": fresh }),
                 QUICK_TIMEOUT,
             )
             .await
-        {
-            warn!(error = %e, "BiDi hub failed to subscribe to backend events");
-            // Not subscribed: the next one to ask tries again.
-            self.backend_events.lock().unwrap().release(&fresh);
-        }
+        else {
+            return Ok(());
+        };
+        warn!(error = %e, "BiDi hub failed to subscribe to backend events");
+        // Not subscribed: the next one to ask tries again.
+        let mut unused = self.backend_events.lock().unwrap().release(events);
+        // Subscribed earlier, and their other users left meanwhile.
+        unused.retain(|e| !fresh.contains(e));
+        self.unsubscribe_backend(&unused).await;
+        Err(e)
     }
 
     /// Let go of events a client no longer wants; the browser stops sending the
@@ -660,7 +672,14 @@ impl BidiHub {
                     });
                 let mut events = events;
                 events.dedup();
-                self.ensure_backend_events(&events).await;
+                if let Err(e) = self.ensure_backend_events(&events).await {
+                    self.reply(
+                        client,
+                        json!({ "type": "error", "id": id, "error": "unknown error", "message": e }),
+                    )
+                    .await;
+                    return;
+                }
                 let sub_id = Uuid::new_v4().to_string();
                 let attached = {
                     let mut clients = self.clients.lock().unwrap();
@@ -773,7 +792,11 @@ impl BidiHub {
                 ownership: None,
             },
         );
-        self.ensure_backend_events(&events).await;
+        if self.ensure_backend_events(&events).await.is_err() {
+            if let Some(c) = self.clients.lock().unwrap().get_mut(&client) {
+                c.subs.clear();
+            }
+        }
         rx
     }
 
@@ -800,9 +823,8 @@ impl BidiHub {
             "browsingContext.contextCreated".to_string(),
             "browsingContext.contextDestroyed".to_string(),
         ];
-        if ownership.is_some() {
-            self.ensure_backend_events(&ownership_events).await;
-        }
+        let tracks_tabs =
+            ownership.is_some() && self.ensure_backend_events(&ownership_events).await.is_ok();
         debug!(client, "BiDi client attached");
 
         let (mut sink, mut stream) = socket.split();
@@ -844,7 +866,7 @@ impl BidiHub {
             let events: Vec<String> = c.subs.into_iter().flat_map(|s| s.events).collect();
             self.release_backend_events(&events).await;
         }
-        if ownership.is_some() {
+        if tracks_tabs {
             self.release_backend_events(&ownership_events).await;
         }
         debug!(client, "BiDi client detached");
@@ -871,7 +893,7 @@ mod tests {
     type Log = Arc<StdMutex<Vec<(String, Value)>>>;
 
     /// A stand-in for Firefox's WebDriver BiDi endpoint: answers everything but
-    /// `never`, and records the commands it got.
+    /// `never`, refuses to subscribe to `bad.event`, and records the commands it got.
     async fn fake_firefox() -> (u16, Log) {
         use tokio_tungstenite::tungstenite::Message;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -896,7 +918,15 @@ mod tests {
                 } else {
                     json!({})
                 };
-                let reply = json!({ "type": "success", "id": v["id"], "result": result });
+                let refused = method == "session.subscribe"
+                    && v["params"]["events"]
+                        .as_array()
+                        .is_some_and(|e| e.contains(&json!("bad.event")));
+                let reply = if refused {
+                    json!({ "type": "error", "id": v["id"], "error": "invalid argument", "message": "bad.event is not a valid event name" })
+                } else {
+                    json!({ "type": "success", "id": v["id"], "result": result })
+                };
                 write
                     .send(Message::Text(reply.to_string().into()))
                     .await
@@ -1045,6 +1075,39 @@ mod tests {
         let unsubscribed: Vec<Value> = calls(&log, "session.unsubscribe");
         assert_eq!(unsubscribed.len(), 1);
         assert_eq!(unsubscribed[0]["events"], json!(["log", "network"]));
+    }
+
+    #[tokio::test]
+    async fn a_refused_subscription_is_an_error_and_costs_nobody_their_events() {
+        let (port, log) = fake_firefox().await;
+        let hub = BidiHub::connect(port).await.unwrap();
+        let mut a = attach(&hub, 1);
+        let mut b = attach(&hub, 2);
+        let count = |e: &str| hub.backend_events.lock().unwrap().0.get(e).copied();
+        let reply = |m: &mut mpsc::Receiver<String>| -> Value {
+            serde_json::from_str(&m.try_recv().unwrap()).unwrap()
+        };
+        // Refused as a whole, with the browser's reason.
+        hub.handle_client_command(1, &subscribe_to(&["network", "bad.event"]))
+            .await;
+        let r = reply(&mut a);
+        assert_eq!((&r["type"], &r["id"]), (&json!("error"), &json!(1)));
+        assert!(r["message"].as_str().unwrap().contains("bad.event"));
+        assert!(hub.clients.lock().unwrap()[&1].subs.is_empty());
+        assert_eq!((count("network"), count("bad.event")), (None, None));
+        // Another client gets the valid one, and keeps it when the first asks
+        // again and leaves.
+        hub.handle_client_command(2, &subscribe_to(&["network"]))
+            .await;
+        assert_eq!(reply(&mut b)["type"], "success");
+        hub.handle_client_command(1, &subscribe_to(&["network", "bad.event"]))
+            .await;
+        assert_eq!(reply(&mut a)["type"], "error");
+        let left = hub.clients.lock().unwrap().remove(&1).unwrap();
+        let events: Vec<String> = left.subs.into_iter().flat_map(|s| s.events).collect();
+        hub.release_backend_events(&events).await;
+        assert_eq!(count("network"), Some(1));
+        assert!(calls(&log, "session.unsubscribe").is_empty());
     }
 
     #[tokio::test]
