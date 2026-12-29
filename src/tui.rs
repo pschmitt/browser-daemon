@@ -532,6 +532,8 @@ impl BrowserTarget {
     }
 }
 
+type Playing = std::sync::Arc<std::sync::Mutex<HashMap<u32, tempfile::NamedTempFile>>>;
+
 struct App {
     tx: tokio::sync::mpsc::UnboundedSender<Msg>,
     /// Requests of actions still running.
@@ -544,6 +546,8 @@ struct App {
     image_generation: u64,
     /// A downloaded recording to play in this terminal next (see `play_here`).
     play_here: Option<tempfile::NamedTempFile>,
+    /// The recordings open in a player, by its process ID.
+    playing: Playing,
     /// The screenshots fetched so far, by session id.
     shots: HashMap<String, picture::Picture>,
     /// When a session's screenshot was last asked for.
@@ -2134,6 +2138,7 @@ impl App {
         self.set_status(format!("{label}…"), false);
         self.pending += 1;
         let tx = self.tx.clone();
+        let playing = self.playing.clone();
         tokio::spawn(async move {
             let done = |result| Msg::Done {
                 label: label.clone(),
@@ -2155,16 +2160,14 @@ impl App {
                 .stderr(std::process::Stdio::null())
                 .spawn();
             match child {
-                Ok(mut child) => {
+                Ok(child) => {
                     let _ = tx.send(done(Ok(format!("Playing in {program}"))));
-                    // The file goes away once the player does.
-                    let _ = tokio::task::spawn_blocking(move || child.wait()).await;
+                    forget_when_done(child, file, playing);
                 }
                 Err(e) => {
                     let _ = tx.send(done(Err(format!("{program}: {e}"))));
                 }
             }
-            drop(file);
         });
     }
 
@@ -3349,6 +3352,7 @@ pub async fn run(args: crate::ctl::Endpoint) -> Result<(), Box<dyn std::error::E
         viewer_ids: Vec::new(),
         image_generation: 0,
         play_here: None,
+        playing: Default::default(),
         shots: HashMap::new(),
         shot_asked: HashMap::new(),
         icons: HashMap::new(),
@@ -3400,6 +3404,8 @@ pub async fn run(args: crate::ctl::Endpoint) -> Result<(), Box<dyn std::error::E
     let result = event_loop(&mut terminal, &mut app, &mut rx, tmux_images, queried);
     app.shots.clear();
     app.icons.clear();
+    // Players still open keep the file they have open.
+    lock(&app.playing).clear();
     let result =
         result.and(terminal_graphics::raster::flush(terminal.backend_mut()).map_err(Into::into));
     if mouse {
@@ -3455,6 +3461,25 @@ fn mpv_has_vo(vo: &str) -> bool {
                 .any(|l| l.split_whitespace().next() == Some(vo))
         })
         .unwrap_or(false)
+}
+
+fn lock(playing: &Playing) -> std::sync::MutexGuard<'_, HashMap<u32, tempfile::NamedTempFile>> {
+    playing.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Remove a recording's file once its player is gone. On a thread of its own:
+/// quitting waits for the runtime's blocking tasks, but not for the player.
+fn forget_when_done(
+    mut child: std::process::Child,
+    file: tempfile::NamedTempFile,
+    playing: Playing,
+) {
+    let id = child.id();
+    lock(&playing).insert(id, file);
+    std::thread::spawn(move || {
+        let _ = child.wait();
+        lock(&playing).remove(&id);
+    });
 }
 
 /// Hand the terminal to mpv for a downloaded recording, then take it back.
@@ -3824,5 +3849,49 @@ mod player_tests {
         assert_eq!(mpv_vo(Some(ProtocolType::Sixel), true), "sixel");
         assert_eq!(mpv_vo(Some(ProtocolType::Iterm2), false), "tct");
         assert_eq!(mpv_vo(None, false), "tct");
+    }
+}
+
+#[cfg(test)]
+mod open_player_tests {
+    use super::{forget_when_done, lock, Playing};
+
+    #[test]
+    fn quitting_does_not_wait_for_an_open_player() {
+        let playing = Playing::default();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_path_buf();
+        let child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let started = std::time::Instant::now();
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(async { forget_when_done(child, file, playing.clone()) });
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert!(path.exists());
+        lock(&playing).clear();
+        assert!(!path.exists());
+        let _ = std::process::Command::new("kill")
+            .arg(pid.to_string())
+            .status();
+    }
+
+    #[test]
+    fn the_file_goes_away_with_its_player() {
+        let playing = Playing::default();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_path_buf();
+        let child = std::process::Command::new("true").spawn().unwrap();
+        forget_when_done(child, file, playing);
+        for _ in 0..100 {
+            if !path.exists() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("the file is still there");
     }
 }
