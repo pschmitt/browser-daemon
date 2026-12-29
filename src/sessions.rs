@@ -692,7 +692,7 @@ impl AppState {
         // Check and insert under one lock, or two requests at once would leave a
         // recorder nothing can stop.
         let mut recordings = self.active_recordings.write().await;
-        if let Some(running) = recordings.get(&session.id) {
+        if let Some(running) = recordings.get(&session.id).filter(|h| !h.is_ended()) {
             return Some((running.recording_id, false));
         }
         // A session that was terminated meanwhile must not get a recorder.
@@ -724,7 +724,19 @@ impl AppState {
             spawn_bidi_frame_feeder(hub.clone(), handle.clone());
         }
         let rec_id = handle.recording_id;
-        recordings.insert(session.id, handle);
+        recordings.insert(session.id, handle.clone());
+        // A recorder that ends by itself (its browser died) is not running any more.
+        let (active, session_id) = (self.active_recordings.clone(), session.id);
+        tokio::spawn(async move {
+            handle.ended().await;
+            let mut recordings = active.write().await;
+            if recordings
+                .get(&session_id)
+                .is_some_and(|h| h.recording_id == rec_id)
+            {
+                recordings.remove(&session_id);
+            }
+        });
         Some((rec_id, true))
     }
 

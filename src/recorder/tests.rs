@@ -530,3 +530,53 @@ async fn a_saved_flight_buffer_is_an_ordinary_recording() {
     assert_eq!(meta.size_bytes, text.len() as u64);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn test_config(name: &str) -> RecorderConfig {
+    let dir = std::env::temp_dir().join(format!("bd-{name}-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    RecorderConfig {
+        enabled: true,
+        recordings_dir: dir,
+        max_storage_bytes: u64::MAX,
+        max_age_secs: 86400 * 365 * 100,
+        max_count: 100,
+        audio: false,
+        ffmpeg: None,
+    }
+}
+
+#[tokio::test]
+async fn a_busy_browser_does_not_end_the_recording_but_a_dead_one_does() {
+    let config = test_config("stall");
+    // Takes connections and never answers, like a Chromium that is busy.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let start = || {
+        start_recording(
+            Uuid::new_v4(),
+            Some(port),
+            None,
+            "n".into(),
+            config.clone(),
+            None,
+            None,
+        )
+    };
+    let handle = start();
+    // Two requests in: the first one timed out.
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let next = tokio::time::timeout(Duration::from_secs(10), listener.accept());
+        held.push(next.await.expect("asks again").unwrap());
+    }
+    assert!(!handle.is_ended(), "a timeout is not the end");
+    // The browser dies: its port refuses.
+    drop(listener);
+    drop(held);
+    tokio::time::timeout(Duration::from_secs(10), handle.ended())
+        .await
+        .expect("the recorder ends with its browser");
+    assert!(handle.is_ended());
+    let _ = std::fs::remove_dir_all(&config.recordings_dir);
+}

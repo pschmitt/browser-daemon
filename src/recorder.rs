@@ -145,6 +145,16 @@ impl SessionRecorderHandle {
         self.stop_flag.store(true, Ordering::SeqCst);
     }
 
+    /// The recorder ended, asked to or because its browser went away.
+    pub fn is_ended(&self) -> bool {
+        self.frame_tx.tx.is_closed()
+    }
+
+    /// Completes once the recorder has ended.
+    pub async fn ended(&self) {
+        self.frame_tx.tx.closed().await;
+    }
+
     pub fn is_paused(&self) -> bool {
         self.clock.is_paused()
     }
@@ -513,6 +523,8 @@ const FAVICON_MAX_BYTES: usize = 128 * 1024;
 /// don't belong together; then the last one stands).
 const GEOMETRY_EXPR: &str = "(() => { const s = Math.min(visualViewport.scale, 1); return [Math.round(innerWidth * s), Math.round(innerHeight * s), outerWidth === innerWidth ? outerHeight - innerHeight : null]; })()";
 const SHOT_REQUEST_ID: u64 = 1 << 30;
+/// A browser that takes connections but does not answer for this long is given up on.
+const PORT_SILENT_LIMIT: Duration = Duration::from_secs(60);
 /// Recorded frames are scaled to fit this box.
 const RECORD_MAX: (f64, f64) = (1024.0, 640.0);
 
@@ -634,6 +646,8 @@ async fn record_session_loop(
     let mut geometry: Option<(u32, u32, u32)> = None;
     let mut chrome_h: u32 = 87;
     let mut last_meta_flush = Instant::now();
+    // Since when the DevTools port gives no answer.
+    let mut silent_since: Option<Instant> = None;
 
     // Main recording loop
     while !stop_flag.load(Ordering::SeqCst) {
@@ -665,6 +679,7 @@ async fn record_session_loop(
         if port.is_none()
             || last_proxy_frame.is_some_and(|at| at.elapsed() < Duration::from_secs(2))
         {
+            silent_since = None;
             match tokio::time::timeout(Duration::from_millis(500), frame_rx.recv()).await {
                 Ok(Some(pf)) => {
                     last_proxy_frame = Some(Instant::now());
@@ -703,16 +718,22 @@ async fn record_session_loop(
         let targets_url = format!("http://127.0.0.1:{}/json/list", port);
         let active_page_target = match http_client.get(&targets_url).send().await {
             Ok(res) => {
+                silent_since = None;
                 if let Ok(targets) = res.json::<Vec<serde_json::Value>>().await {
                     pick_visible(page_candidates(targets)).await
                 } else {
                     None
                 }
             }
-            Err(_) => {
-                // Port unreachable, Chromium probably died
-                debug!(session_id = %session_id, "Session port unreachable, exiting recorder");
-                break;
+            Err(e) => {
+                // Refused: Chromium is gone. Anything else (a timeout) may be a busy one.
+                let refused = e.is_connect() && !e.is_timeout();
+                let since = *silent_since.get_or_insert_with(Instant::now);
+                if refused || since.elapsed() > PORT_SILENT_LIMIT {
+                    debug!(session_id = %session_id, error = %e, "Session port unreachable, exiting recorder");
+                    break;
+                }
+                None
             }
         };
 
@@ -1088,6 +1109,8 @@ async fn record_session_loop(
         }
     }
 
+    // No more frames: whoever holds the handle sees that the recorder ended.
+    drop(frame_rx);
     if let Some(w) = frames_writer.as_mut() {
         let _ = w.flush().await;
     }
