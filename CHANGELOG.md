@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-30
+
 ### Added
 
 * **Save page** in the live view's session menu downloads the tab as one self-contained
