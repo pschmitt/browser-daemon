@@ -4,6 +4,11 @@
 
 ### Added
 
+* Agents can have a label, icon and color of your own (`--agents-file`,
+  `services.browser-daemon.agentLooks.agents`), so accounts of one agent can be told
+  apart in the dashboard, the live view, `session list` and the TUI, which has their
+  icons now. `--agent-looks false` turns icons and colors of agents off
+  ([Agent looks](docs/mcp.md#agent-looks)).
 * `browser_passkey` takes an `account` for sites with passkeys of several accounts
   (github.com refused these sign-ins before), and `status=true` tells an agent how
   the last sign-in went, with the accounts to choose from.

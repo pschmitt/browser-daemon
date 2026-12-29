@@ -1745,3 +1745,33 @@ test('the dashboard draws the visible section only, and refreshes pictures one r
   asked[0].resolve(true); await round;
   assert.equal(drawn.at(-1), 'Sessions');
 });
+
+test('agents look as the node says, variants like their agent, and plain when switched off', () => {
+  const common = readFileSync(new URL('../assets/common.js', import.meta.url), 'utf8');
+  const start = common.indexOf('const AGENT_SVG = {');
+  const end = common.indexOf('// Markdown for notes', start);
+  assert.ok(start >= 0 && end > start);
+  const context = vm.createContext({});
+  vm.runInContext(common.slice(start, end), context);
+  const look = (name) => {
+    context.c = {agent_name: name, from: 'node'};
+    return Array.from(vm.runInContext('[agentBrand(c), agentShort(c), agentStyle(c)]', context));
+  };
+  // Before the node has answered
+  assert.deepEqual(look('claude-code 2.1.3'), ['claude', 'claude', '']);
+  context.setAgentLooks([
+    {id: 'claude', kind: 'claude', label: 'Claude', icon: '', color: '#d97757'},
+    {id: 'agy', kind: 'agy', label: 'Antigravity', icon: '', color: null},
+    {id: 'claude-team', kind: 'claude', label: 'Claude Team', icon: '', color: '#af87ff'},
+    {id: 'evil', kind: 'constructor', label: '<b>', icon: '', color: '"><script>'},
+  ]);
+  const team = ['claude', 'Claude Team', ' style="--agent:#af87ff"'];
+  assert.deepEqual(look('claude-team 2.1.3'), team);
+  assert.deepEqual(look('claude-code 2.1.3 (team)'), team);
+  assert.deepEqual(look('claude-lab 2.1.3'), ['claude', 'claude-lab', ' style="--agent:#d97757"']);
+  assert.deepEqual(look('antigravity'), ['antigravity', 'Antigravity', '']);
+  assert.deepEqual(look('evil'), ['agent', '<b>', '']);
+  assert.deepEqual(look('something 1'), ['agent', 'something', '']);
+  context.setAgentLooks([]);
+  assert.deepEqual(look('claude-team 2.1.3'), ['agent', 'claude-team', '']);
+});

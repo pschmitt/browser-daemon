@@ -153,7 +153,11 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
                         Cell::from(dur(ss.uptime_seconds)),
                         Cell::from(ss.viewer_count.to_string()),
                         Cell::from(ss.client_count.to_string()),
-                        Cell::from(crate::ctl::agents(&ss.clients)),
+                        Cell::from(crate::ctl::agent_spans(
+                            &ss.clients,
+                            &ov.agent_looks,
+                            icons(),
+                        )),
                         Cell::from(rec).fg(Color::Red),
                     ])
                 })
@@ -716,7 +720,10 @@ fn draw_session(f: &mut Frame, app: &mut App, ov: &MeshOverview, s: &MeshSession
             ),
         ),
         kv("Viewers", Line::from(ss.viewer_count.to_string())),
-        kv("Clients", Line::from(crate::ctl::agents(&ss.clients))),
+        kv(
+            "Clients",
+            crate::ctl::agent_spans(&ss.clients, &ov.agent_looks, icons()),
+        ),
     ];
     let mut lines: Vec<Line> = Vec::new();
     if !chips.is_empty() {

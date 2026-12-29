@@ -18,6 +18,8 @@
 }
 :root[data-theme="dark"] { color-scheme: dark; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+/* An agent's mark in its color, mixed with the text's so that light ones show on a light page. */
+.agent-ic[style] { color: color-mix(in oklab, var(--agent) 82%, var(--fg)); }
 /* Notes, rendered from Markdown. */
 .md { font-size: 13.5px; line-height: 1.5; word-break: break-word; }
 .md > :first-child { margin-top: 0; }

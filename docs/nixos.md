@@ -24,6 +24,15 @@ Enable the service in your NixOS configuration:
     enable = true;
     bind = "127.0.0.1:3001";
     maxSessions = 8;
+    # Optional: how agents look in the dashboard, see mcp.md#agent-looks.
+    agentLooks.agents = [
+      {
+        id = "claude-team";
+        kind = "claude";
+        label = "Claude Team";
+        color = "#af87ff";
+      }
+    ];
     # Optional: proxies sessions and profiles can choose from.
     proxies = [
       {

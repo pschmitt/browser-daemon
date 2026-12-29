@@ -156,6 +156,38 @@ When a wall is found, the server polls for up to `--challenge-wait` seconds (def
 
 The dashboard shows what each agent connection is doing. `browser_set_topic` (`topic`, a few words; empty clears it) sets that label for every connection of the agent's conversation, so agents need no shell script. The conversation id is read once at startup from `CLAUDE_CODE_SESSION_ID`, else `CODEX_THREAD_ID`, else `CODEX_SESSION_ID`; without one the tool says so. The label goes to `POST /api/agent-topic` on every online node (no secret is sent) and the answer counts the connections labelled. A label only sticks to connected clients: when no browser is connected yet, the topic is kept and applied after the first browser tool call, and again after each browser switch.
 
+## Agent looks
+
+The dashboard, the live view, `browser-daemon session list` and the TUI show the
+agent that drives a session with its mark, in its color. Claude, Codex, Antigravity,
+OpenCode, Gemini, Copilot, Cursor and Hermes are built in; `--agents-file` (or
+`services.browser-daemon.agentLooks.agents` in NixOS) changes them or adds your own:
+
+```json
+[
+  { "id": "claude-team", "kind": "claude", "label": "Claude Team", "color": "#af87ff" },
+  { "id": "helper", "label": "Helper", "icon": "U+F0AD", "color": "#48cdb9" }
+]
+```
+
+| Field | Meaning |
+| --- | --- |
+| `id` | The name the agent reports, without its version |
+| `kind` | The agent it is a variant of: it has that one's mark, and its color unless set |
+| `label` | Its name in the web UI |
+| `icon` | A Nerd Font glyph or its code point, for the TUI. The web UI draws the mark of the `kind`, or a robot |
+| `color` | `#rrggbb`. Marks that have several colors of their own (Antigravity, Gemini, Hermes) keep them in the web UI |
+
+An agent names itself with `agent=` on the CDP URL. To tell accounts of one agent
+apart, name them `claude-team 2.1.3` (`claude-code 2.1.3 (team)` means the same);
+without an entry of its own a variant looks like its agent. Each node shows the
+sessions of the whole mesh with its own looks (`GET /api/agents`). A value that is
+not valid is logged when the daemon starts, and left out.
+
+`--agent-looks false` (`agentLooks.enable = false`) turns them off: one plain mark for
+all agents in the web UI, only names in the terminal. `NO_COLOR` and
+`BROWSER_DAEMON_TUI_ICONS=off` work as elsewhere.
+
 ## Recording and sharing
 
 `browser_recording` starts and stops an ordinary recording of the agent's own session (`POST /api/sessions/{id}/record`, `.../stop-record`) and says whether one is running; the answer names the recording id and the dashboard link (`<node>/#recordings/<id>`). Recordings cannot be named.

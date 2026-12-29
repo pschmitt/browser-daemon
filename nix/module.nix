@@ -578,6 +578,53 @@ in
       description = "Upstream proxies sessions can be routed through, per session or as a profile default.";
     };
 
+    agentLooks = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Icons and colors for agents. Off, the web UI has the same plain mark for all of them, and the CLI and TUI only their names (`--agent-looks false`).";
+      };
+      agents = lib.mkOption {
+        type = lib.types.listOf (
+          lib.types.submodule {
+            options = {
+              id = lib.mkOption {
+                type = lib.types.strMatching "[a-z0-9._-]{1,64}";
+                example = "claude-team";
+                description = "The agent's name as its browser MCP reports it, without the version.";
+              };
+              kind = lib.mkOption {
+                type = lib.types.nullOr (lib.types.strMatching "[a-z0-9._-]{1,64}");
+                default = null;
+                example = "claude";
+                description = "The agent it is a variant of, whose mark it has, and whose color unless set here.";
+              };
+              label = lib.mkOption {
+                type = lib.types.nullOr lib.types.str;
+                default = null;
+                example = "Claude Team";
+                description = "Name shown in the web UI.";
+              };
+              icon = lib.mkOption {
+                type = lib.types.nullOr lib.types.str;
+                default = null;
+                example = "U+EC82";
+                description = "A Nerd Font glyph for the TUI, or its code point. The web UI draws the mark of `kind`.";
+              };
+              color = lib.mkOption {
+                type = lib.types.nullOr (lib.types.strMatching "#[0-9a-fA-F]{6}");
+                default = null;
+                example = "#af87ff";
+                description = "Color of the mark.";
+              };
+            };
+          }
+        );
+        default = [ ];
+        description = "Looks of agents on top of the built-in ones (Claude, Codex, Antigravity, OpenCode and others).";
+      };
+    };
+
     idleTimeoutMinutes = lib.mkOption {
       type = lib.types.ints.unsigned;
       default = 30;
@@ -978,6 +1025,16 @@ in
                     // lib.optionalAttrs (p.url != null) { inherit (p) url; }
                     // lib.optionalAttrs (p.urlFile != null) { url_file = p.urlFile; }
                   ) cfg.proxies
+                )}"
+              ]
+              ++ lib.optionals (!cfg.agentLooks.enable) [
+                "--agent-looks"
+                "false"
+              ]
+              ++ lib.optionals (cfg.agentLooks.enable && cfg.agentLooks.agents != [ ]) [
+                "--agents-file"
+                "${(pkgs.formats.json { }).generate "browser-daemon-agents.json" (
+                  map (lib.filterAttrs (_: value: value != null)) cfg.agentLooks.agents
                 )}"
               ]
               ++ lib.optionals (cfg.socksProxy.listen != null) (

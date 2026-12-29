@@ -125,6 +125,9 @@ pub struct MeshOverview {
     /// The label registry: icons, and what was deleted.
     #[serde(default)]
     pub labels: labels::Digest,
+    /// How this node shows agents, for the dashboard, the CLI and the TUI.
+    #[serde(default = "looks::Looks::builtin")]
+    pub agent_looks: looks::Looks,
 }
 
 pub(crate) async fn api_mesh_node(
@@ -728,6 +731,7 @@ pub async fn fetch_mesh_overview(state: &AppState) -> MeshOverview {
         total_storage_bytes,
         max_storage_bytes,
         labels: labels::digest(state).await,
+        agent_looks: looks::current(),
     };
     state.peer_memory.learn(&overview).await;
     overview

@@ -5726,7 +5726,7 @@ function showClientDetails(s) {
 
 function agentIcon(c, cls = 'sm') {
   const b = agentBrand(c);
-  return `<svg class="i ${cls} agent-ic" viewBox="0 0 24 24" aria-hidden="true"><title>${AGENT_TITLE[b]}</title>${AGENT_SVG[b]}</svg>`;
+  return `<svg class="i ${cls} agent-ic"${agentStyle(c)} viewBox="0 0 24 24" aria-hidden="true"><title>${esc(agentTitle(c))}</title>${AGENT_SVG[b]}</svg>`;
 }
 
 // A connected automation client, for the hover: the agent and its conversation (when
@@ -7148,6 +7148,7 @@ let pendingPlay = new URLSearchParams(location.search).get('play');
 function applyOverview(data) {
   if (!data || !data.local_node) return;
   ov = data;
+  setAgentLooks(data.agent_looks);
   currentOverview = data;
   lastData = Date.now();
   pollFailures = 0;

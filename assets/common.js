@@ -141,7 +141,7 @@ function faviconSrc(url, iconUrl = '') {
 // Which agent drives a session, by the name its browser MCP reports ("claude-code 2.1.296",
 // "codex", ...): the agent's own mark instead of a generic robot.
 const AGENT_SVG = {
-  claude: '<path d="M12 3v18M3 12h18M5.64 5.64l12.72 12.72M18.36 5.64 5.64 18.36" fill="none" stroke="#d97757" stroke-width="2.4" stroke-linecap="round"/>',
+  claude: '<path d="M12 3v18M3 12h18M5.64 5.64l12.72 12.72M18.36 5.64 5.64 18.36" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>',
   // OpenAI's knot (simple-icons).
   codex: '<path fill="currentColor" stroke="none" d="M22.2819 9.8211a5.9847 5.9847 0 0 0-.5157-4.9108 6.0462 6.0462 0 0 0-6.5098-2.9A6.0651 6.0651 0 0 0 4.9807 4.1818a5.9847 5.9847 0 0 0-3.9977 2.9 6.0462 6.0462 0 0 0 .7427 7.0966 5.98 5.98 0 0 0 .511 4.9107 6.051 6.051 0 0 0 6.5146 2.9001A5.9847 5.9847 0 0 0 13.2599 24a6.0557 6.0557 0 0 0 5.7718-4.2058 5.9894 5.9894 0 0 0 3.9977-2.9001 6.0557 6.0557 0 0 0-.7475-7.0729zm-9.022 12.6081a4.4755 4.4755 0 0 1-2.8764-1.0408l.1419-.0804 4.7783-2.7582a.7948.7948 0 0 0 .3927-.6813v-6.7369l2.02 1.1686a.071.071 0 0 1 .038.052v5.5826a4.504 4.504 0 0 1-4.4945 4.4944zm-9.6607-4.1254a4.4708 4.4708 0 0 1-.5346-3.0137l.142.0852 4.783 2.7582a.7712.7712 0 0 0 .7806 0l5.8428-3.3685v2.3324a.0804.0804 0 0 1-.0332.0615L9.74 19.9502a4.4992 4.4992 0 0 1-6.1408-1.6464zM2.3408 7.8956a4.485 4.485 0 0 1 2.3655-1.9728V11.6a.7664.7664 0 0 0 .3879.6765l5.8144 3.3543-2.0201 1.1685a.0757.0757 0 0 1-.071 0l-4.8303-2.7865A4.504 4.504 0 0 1 2.3408 7.872zm16.5963 3.8558L13.1038 8.364 15.1192 7.2a.0757.0757 0 0 1 .071 0l4.8303 2.7913a4.4944 4.4944 0 0 1-.6765 8.1042v-5.6772a.79.79 0 0 0-.407-.667zm2.0107-3.0231l-.142-.0852-4.7735-2.7818a.7759.7759 0 0 0-.7854 0L9.409 9.2297V6.8974a.0662.0662 0 0 1 .0284-.0615l4.8303-2.7866a4.4992 4.4992 0 0 1 6.6802 4.66zM8.3065 12.863l-2.02-1.1638a.0804.0804 0 0 1-.038-.0567V6.0742a4.4992 4.4992 0 0 1 7.3757-3.4537l-.142.0805L8.704 5.459a.7948.7948 0 0 0-.3927.6813zm1.0976-2.3654l2.602-1.4998 2.6069 1.4998v2.9994l-2.5974 1.4997-2.6067-1.4997Z"/>',
   gemini: '<defs><linearGradient id="ag-gem" x1="3" y1="21" x2="21" y2="3" gradientUnits="userSpaceOnUse"><stop stop-color="#4f8cf7"/><stop offset=".55" stop-color="#9b72f2"/><stop offset="1" stop-color="#f48fb1"/></linearGradient></defs><path d="M12 2c.7 5.6 4.4 9.3 10 10-5.6.7-9.3 4.4-10 10-.7-5.6-4.4-9.3-10-10 5.6-.7 9.3-4.4 10-10z" fill="url(#ag-gem)" stroke="none"/>',
@@ -157,14 +157,47 @@ const AGENT_SVG = {
   agent: '<g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="8" width="16" height="12" rx="3"/><path d="M12 4v4M9.5 13v1M14.5 13v1M9.5 17h5M2 13v3M22 13v3"/></g>',
 };
 const AGENT_TITLE = { claude: 'Claude', codex: 'Codex', gemini: 'Gemini', antigravity: 'Antigravity', opencode: 'OpenCode', cursor: 'Cursor', copilot: 'Copilot', hermes: 'Hermes', agent: 'Agent' };
-// The agent as shown: without its version, and "claude" rather than "claude-code".
-const agentShort = (c) => String(c?.agent_name || "").replace(/ \d[\w.-]*/, "").replace(/^claude-code/, "claude");
+// How agents look: [{id, kind, label, icon, color}] from the node (src/looks.rs),
+// which has checked them. Empty when switched off: every agent then has the plain
+// mark. Until it is known, agents are recognized by name.
+let agentLooks = null;
+function setAgentLooks(looks) { agentLooks = Array.isArray(looks) ? looks : null; }
+// The id in the name an agent reports, as id_of in src/looks.rs has it.
+function agentId(name) {
+  const words = String(name || "").toLowerCase().split(/\s+/).filter(Boolean);
+  const id = ({ "claude-code": "claude", antigravity: "agy" })[words[0]] || words[0] || "";
+  const variant = words.length > 1 && /^\(([a-z0-9._-]{1,64})\)$/.exec(words.at(-1));
+  return variant ? `${id}-${variant[1]}` : id;
+}
+function agentLook(c) {
+  if (!agentLooks || !c?.agent_name) return null;
+  const id = agentId(c.agent_name);
+  return agentLooks.find((l) => l.id === id)
+    || agentLooks.filter((l) => id.startsWith(l.id + "-")).sort((a, b) => b.id.length - a.id.length)[0] || null;
+}
+// The agent as shown: its label, else its name without the version, and "claude"
+// rather than "claude-code".
+function agentShort(c) {
+  const look = agentLook(c);
+  if (look && look.id === agentId(c.agent_name)) return look.label;
+  return String(c?.agent_name || "").replace(/ \d[\w.-]*/, "").replace(/^claude-code/, "claude");
+}
+const agentTitle = (c) => { const look = agentLook(c); return look ? agentShort(c) : AGENT_TITLE[agentBrand(c)]; };
+// Attributes that give the mark its color; marks of several colors keep theirs.
+function agentStyle(c) {
+  const color = agentLook(c)?.color;
+  return /^#[0-9a-f]{6}$/i.test(color || "") ? ` style="--agent:${color}"` : "";
+}
 // Shared session-card and live-view label: agent and topic, or its origin.
 function agentLabel(c) {
   if (!c.agent_name) return `Agent · ${c.from}`;
   return c.topic ? `${agentShort(c)}: ${c.topic}` : `${agentShort(c)} · ${c.from}`;
 }
 function agentBrand(c) {
+  if (agentLooks && !agentLooks.length) return 'agent';
+  const kind = agentLook(c)?.kind;
+  if (kind === 'agy') return 'antigravity';
+  if (kind && Object.hasOwn(AGENT_SVG, kind)) return kind;
   const n = String(c?.agent_name || c?.integration || c?.kind || '').toLowerCase();
   if (/claude/.test(n)) return 'claude';
   if (/codex|openai|chatgpt/.test(n)) return 'codex';

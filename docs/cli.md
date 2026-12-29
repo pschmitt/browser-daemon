@@ -93,6 +93,10 @@ Options:
           Reshape the input of /chromium clients to look human unless they opt out (human_input=0) [default: false] [possible values: true, false]
       --proxies-file <PROXIES_FILE>
           JSON list of upstream proxies sessions can use: [{"id", "name", "url"}]
+      --agents-file <AGENTS_FILE>
+          JSON list of how agents look: [{"id", "kind", "label", "icon", "color"}] [env: BROWSER_DAEMON_AGENTS_FILE=]
+      --agent-looks <AGENT_LOOKS>
+          Icons and colors for agents in the dashboard, the live view, the CLI and the TUI [default: true] [possible values: true, false]
       --extension-dir <EXTENSION_DIRS>
           Live-view extension to load (a directory with manifest.json), such as rbw's vault
       --pulse-server <PULSE_SERVER>

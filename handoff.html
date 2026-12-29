@@ -4296,7 +4296,7 @@ let currentHoveredTab = null;
 let currentHoveredAnchor = null;
 
 function agentSvg(c) {
-  return `<svg viewBox="0 0 24 24" aria-hidden="true" width="14" height="14">${AGENT_SVG[agentBrand(c)]}</svg>`;
+  return `<svg class="agent-ic"${agentStyle(c)} viewBox="0 0 24 24" aria-hidden="true" width="14" height="14">${AGENT_SVG[agentBrand(c)]}</svg>`;
 }
 
 function scheduleTabHover(tab, anchorEl, delay = 250) {
@@ -4341,7 +4341,7 @@ function showTabHoverMenu(tab, anchorEl) {
   const title = tab.title || fallback;
   const owner = tab.owner;
   const brand = owner ? agentBrand(owner) : null;
-  const brandTitle = brand ? (AGENT_TITLE[brand] || owner.integration || owner.agent_name || "Agent") : "";
+  const brandTitle = brand ? (agentTitle(owner) || owner.integration || owner.agent_name || "Agent") : "";
   const ownerName = owner ? (owner.integration || agentShort(owner) || owner.kind || brandTitle) : "";
 
   let ownerHtml = "";
@@ -4628,7 +4628,7 @@ async function closeSharedTab(id) {
 function showOwnerSheet(tab) {
   const o = tab.owner;
   if (!o) return;
-  const brand = AGENT_TITLE[agentBrand(o)] || o.integration || o.agent_name || "Agent";
+  const brand = agentTitle(o) || o.integration || o.agent_name || "Agent";
   const row = (k, v, mono) => v ? `<div class="pm-context-row"><span>${k}</span><strong${mono ? ' class="mono"' : ""}>${esc(v)}</strong></div>` : "";
   const sheet = $("ownerSheet");
   sheet.firstElementChild.innerHTML = `<div class="os-head">${agentSvg(o)}<span>${esc(brand)}</span><button type="button" class="btn-close os-x" aria-label="Close" title="Close">✕</button></div>`
@@ -4692,7 +4692,7 @@ function renderTabGrid(pages, visible) {
       const b = document.createElement("button");
       b.type = "button"; b.className = "tg-badge own";
       b.setAttribute("aria-label", "Owner: " + tabOwnerLabel(p.owner));
-      b.innerHTML = `${agentSvg(p.owner)}<span>${esc(p.owner.integration || agentShort(p.owner) || p.owner.kind || AGENT_TITLE[agentBrand(p.owner)] || "Agent")}</span>`;
+      b.innerHTML = `${agentSvg(p.owner)}<span>${esc(p.owner.integration || agentShort(p.owner) || p.owner.kind || agentTitle(p.owner) || "Agent")}</span>`;
       b.onclick = (e) => { e.stopPropagation(); showOwnerSheet(p); };
       badges.appendChild(b);
     }
@@ -5570,6 +5570,8 @@ async function sessionApi(method, path) {
 
 // The node's proxies, for the session menu (not reachable through the public view).
 let proxyNames = {};
+fetch("/api/agents", { headers: authHeaders() }).then((r) => (r.ok ? r.json() : null))
+  .then((looks) => { setAgentLooks(looks); renderTabOwner(); }).catch(() => { /* recognized by name */ });
 fetch("/api/proxies", { headers: authHeaders() }).then((r) => (r.ok ? r.json() : []))
   .then((list) => {
     proxyNames = Object.fromEntries(list.map((x) => [x.id, x.name]));

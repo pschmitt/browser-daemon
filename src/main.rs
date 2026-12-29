@@ -29,6 +29,7 @@ mod labels;
 mod live_ws;
 mod local;
 mod login_api;
+mod looks;
 mod mcp;
 mod mesh;
 mod names;
@@ -415,6 +416,21 @@ pub struct Args {
 
     #[arg(
         long,
+        env = "BROWSER_DAEMON_AGENTS_FILE",
+        help = "JSON list of how agents look: [{\"id\", \"kind\", \"label\", \"icon\", \"color\"}]"
+    )]
+    pub agents_file: Option<PathBuf>,
+
+    #[arg(
+        long,
+        default_value_t = true,
+        action = clap::ArgAction::Set,
+        help = "Icons and colors for agents in the dashboard, the live view, the CLI and the TUI"
+    )]
+    pub agent_looks: bool,
+
+    #[arg(
+        long,
         help = "Serve a SOCKS5 proxy on this address (HOST:PORT) so other nodes can route sessions through this node's network"
     )]
     pub socks_listen: Option<SocketAddr>,
@@ -780,6 +796,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(1);
         }
     };
+    looks::init(args.agent_looks, args.agents_file.as_deref());
     let proxies = match args.proxies_file {
         Some(ref path) => match proxies::load(path) {
             Ok(list) => list,
@@ -1382,6 +1399,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             get(api_get_session).delete(api_delete_session),
         )
         .route("/api/proxies", get(api_list_proxies))
+        .route("/api/agents", get(looks::api_agents))
         .route(
             "/api/settings",
             get(api_get_settings).patch(api_update_settings),

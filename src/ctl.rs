@@ -789,6 +789,11 @@ fn cell_color(col: usize, cell: &str) -> &'static str {
 /// A kubectl-style table: upper-case header, columns padded to their widest
 /// cell, colored on a terminal.
 pub(crate) fn table(head: &[&str], rows: &[Vec<String>]) {
+    table_painted(head, rows, |_| None);
+}
+
+/// The same, with the last column of a row (by its index) as `last` paints it.
+fn table_painted(head: &[&str], rows: &[Vec<String>], last: impl Fn(usize) -> Option<String>) {
     let color = color_enabled();
     let mut width: Vec<usize> = head.iter().map(|h| h.chars().count()).collect();
     for row in rows {
@@ -796,10 +801,14 @@ pub(crate) fn table(head: &[&str], rows: &[Vec<String>]) {
             width[i] = width[i].max(c.chars().count());
         }
     }
-    let line = |cells: Vec<&str>, header: bool| {
+    let line = |cells: Vec<&str>, header: bool, painted: Option<String>| {
         let mut out = String::new();
         for (i, c) in cells.iter().enumerate() {
             let last = i + 1 == cells.len();
+            if let Some(painted) = painted.as_ref().filter(|_| last && color) {
+                out.push_str(painted);
+                continue;
+            }
             let padded = if last {
                 (*c).to_string()
             } else {
@@ -820,9 +829,9 @@ pub(crate) fn table(head: &[&str], rows: &[Vec<String>]) {
         }
         println!("{}", out.trim_end());
     };
-    line(head.to_vec(), true);
-    for row in rows {
-        line(row.iter().map(String::as_str).collect(), false);
+    line(head.to_vec(), true, None);
+    for (i, row) in rows.iter().enumerate() {
+        line(row.iter().map(String::as_str).collect(), false, last(i));
     }
 }
 
@@ -894,10 +903,12 @@ fn confirm(question: &str, yes: bool) -> R<()> {
     }
 }
 
-/// The agents driving a session: their name and what they say they are doing.
-pub fn agents(clients: &[crate::clients::ClientInfo]) -> String {
-    let mut seen: Vec<String> = Vec::new();
+/// The agents driving a session, each once: what they say they are doing after
+/// their name, and that name (none for integrations and unnamed clients).
+fn agent_labels(clients: &[crate::clients::ClientInfo]) -> Vec<(String, Option<&str>)> {
+    let mut seen: Vec<(String, Option<&str>)> = Vec::new();
     for c in clients {
+        let name = c.agent_name.as_deref().filter(|_| c.integration.is_none());
         let label = match (c.agent_name.as_deref(), c.topic.as_deref()) {
             _ if c.integration.is_some() => c.integration.clone().unwrap_or_default(),
             (Some(a), Some(t)) => format!("{a}: {t}"),
@@ -906,15 +917,75 @@ pub fn agents(clients: &[crate::clients::ClientInfo]) -> String {
             (None, None) if c.agent => c.kind.clone(),
             (None, None) => continue,
         };
-        if !seen.contains(&label) {
-            seen.push(label);
+        if !seen.iter().any(|(known, _)| *known == label) {
+            seen.push((label, name));
         }
     }
-    if seen.is_empty() {
+    seen
+}
+
+/// The agents driving a session as text.
+pub fn agents(clients: &[crate::clients::ClientInfo]) -> String {
+    let labels: Vec<String> = agent_labels(clients).into_iter().map(|(l, _)| l).collect();
+    if labels.is_empty() {
         "-".to_string()
     } else {
-        seen.join("; ")
+        labels.join("; ")
     }
+}
+
+/// The same with each agent in its color (for the terminal, without glyphs like
+/// the other columns), or none when no agent has one.
+fn painted_agents(
+    clients: &[crate::clients::ClientInfo],
+    looks: &crate::looks::Looks,
+) -> Option<String> {
+    let mut any = false;
+    let parts: Vec<String> = agent_labels(clients)
+        .into_iter()
+        .map(
+            |(label, name)| match name.and_then(|n| looks.find(n)).and_then(|look| look.color) {
+                Some((r, g, b)) => {
+                    any = true;
+                    format!("\x1b[38;2;{r};{g};{b}m{label}\x1b[0m")
+                }
+                None => label,
+            },
+        )
+        .collect();
+    any.then(|| parts.join("; "))
+}
+
+/// The same for the TUI: each agent's glyph in its color, then its text.
+pub fn agent_spans(
+    clients: &[crate::clients::ClientInfo],
+    looks: &crate::looks::Looks,
+    icons: bool,
+) -> ratatui::text::Line<'static> {
+    use ratatui::{
+        style::{Color, Style},
+        text::{Line, Span},
+    };
+    let labels = agent_labels(clients);
+    if labels.is_empty() {
+        return Line::from("-");
+    }
+    let mut spans = Vec::new();
+    for (i, (label, name)) in labels.into_iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::raw("; "));
+        }
+        let look = name.and_then(|n| looks.find(n));
+        if let Some(look) = look.filter(|look| icons && !look.icon.is_empty()) {
+            let style = look
+                .color
+                .map_or_else(Style::new, |(r, g, b)| Style::new().fg(Color::Rgb(r, g, b)));
+            spans.push(Span::styled(look.icon.clone(), style));
+            spans.push(Span::raw(" "));
+        }
+        spans.push(Span::raw(label));
+    }
+    Line::from(spans)
 }
 
 fn ws_url(s: &MeshSession) -> String {
@@ -971,12 +1042,13 @@ pub async fn session(args: SessionArgs) -> R<()> {
                     ]
                 })
                 .collect();
-            table(
+            table_painted(
                 &[
                     "ID", "NAME", "NODE", "ENGINE", "PROFILE", "UP", "TABS", "REC", "PROXY",
                     "AGENT",
                 ],
                 &rows,
+                |i| painted_agents(&sessions[i].session.clients, &c.ov.agent_looks),
             );
         }
         SessionCmd::Show { session, node } => {
@@ -3224,5 +3296,25 @@ mod tests {
             ]),
             "claude: netbox"
         );
+        let looks = crate::looks::Looks::builtin();
+        let two = [
+            client(Some("claude-code 2.1.3"), Some("netbox"), true),
+            client(Some("mine"), None, true),
+        ];
+        assert_eq!(
+            painted_agents(&two, &looks).unwrap(),
+            "\x1b[38;2;217;119;87mclaude-code 2.1.3: netbox\x1b[0m; mine"
+        );
+        assert_eq!(
+            agent_spans(&two, &looks, true).to_string(),
+            "\u{ec82} claude-code 2.1.3: netbox; mine"
+        );
+        // Icons off, looks off, or an agent nobody knows: only the text
+        let plain = agents(&two);
+        assert_eq!(agent_spans(&two, &looks, false).to_string(), plain);
+        let off = crate::looks::Looks::off();
+        assert_eq!(agent_spans(&two, &off, true).to_string(), plain);
+        assert_eq!(painted_agents(&two, &off), None);
+        assert_eq!(painted_agents(&two[1..], &looks), None);
     }
 }
