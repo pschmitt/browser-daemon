@@ -213,6 +213,9 @@ class FakeResponse:
         self.content_type = content_type
         self.content_length = 0 if body is None else 1
 
+    async def read(self) -> bytes:
+        return b""
+
     async def json(self) -> dict[str, Any]:
         if self.body is None:
             raise ValueError("response has no JSON body")
@@ -510,3 +513,19 @@ def test_get_coordinator_never_falls_back_to_another_entry(integration):
     assert integration.async_get_coordinator(hass) is coordinator
     assert integration.async_get_coordinator(hass, "a") is coordinator
     assert integration.async_get_coordinator(hass, "gone") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["request", "read"])
+async def test_api_timeouts_are_connection_errors(phase):
+    response = FakeResponse(200, {})
+    http = FakeHttpSession(response)
+
+    async def time_out(*args: Any, **kwargs: Any) -> None:
+        raise TimeoutError
+
+    setattr(http if phase == "request" else response, phase, time_out)
+    client = api.BrowserDaemonClient(http, "http://daemon.test", cluster_secret="secret")
+
+    with pytest.raises(api.BrowserDaemonConnectionError, match="Timed out"):
+        await client.async_get_overview()

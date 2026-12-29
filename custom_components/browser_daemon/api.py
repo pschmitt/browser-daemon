@@ -104,7 +104,7 @@ class BrowserDaemonClient:
                             self._token_expires_at = now + 86400
                             return self._cached_token
 
-        except aiohttp.ClientError as err:
+        except (aiohttp.ClientError, TimeoutError) as err:
             _LOGGER.debug("Could not fetch auth cookie token from %s: %s", url, err)
 
         return None
@@ -159,11 +159,17 @@ class BrowserDaemonClient:
                     retry_auth=False,
                 )
 
+            # The timeout covers the body too: read it here, where that is handled.
+            await resp.read()
             return resp
 
         except aiohttp.ClientConnectorError as err:
             raise BrowserDaemonConnectionError(
                 f"Cannot connect to browser-daemon at {url}: {err}"
+            ) from err
+        except TimeoutError as err:
+            raise BrowserDaemonConnectionError(
+                f"Timed out waiting for browser-daemon at {url}"
             ) from err
         except aiohttp.ClientError as err:
             raise BrowserDaemonConnectionError(
