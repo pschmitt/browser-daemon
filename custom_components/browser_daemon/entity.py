@@ -65,8 +65,9 @@ class BrowserDaemonNodeEntity(CoordinatorEntity[BrowserDaemonCoordinator]):
         url = node_info.get("url")
 
         dev_reg = dr.async_get(coordinator.hass)
-        parent_device = dev_reg.async_get_device(
-            identifiers={(DOMAIN, f"{coordinator.entry.entry_id}_mesh")}
+        parent_device = dev_reg.async_get_device_by_identifier(
+            (DOMAIN, f"{coordinator.entry.entry_id}_mesh"),
+            coordinator.entry.entry_id,
         )
         via_device_id = parent_device.id if parent_device else None
 
@@ -112,8 +113,9 @@ class BrowserDaemonBrowserEntity(CoordinatorEntity[BrowserDaemonCoordinator]):
 
         info = self.browser_data
         dev_reg = dr.async_get(coordinator.hass)
-        parent_device = dev_reg.async_get_device(
-            identifiers={(DOMAIN, f"{coordinator.entry.entry_id}_mesh")}
+        parent_device = dev_reg.async_get_device_by_identifier(
+            (DOMAIN, f"{coordinator.entry.entry_id}_mesh"),
+            coordinator.entry.entry_id,
         )
         self._attr_device_info = DeviceInfo(
             identifiers={
