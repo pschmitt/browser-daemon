@@ -263,3 +263,47 @@ async def test_starting_and_stopping_a_browser_may_take_longer_than_other_reques
     await bd.delete_session("abc")
     await bd.sessions()
     assert waits == [300, 300, 30]
+
+
+async def test_the_local_node_can_be_named_before_an_overview(daemon):
+    bd, seen, answers = daemon
+    answers[("GET", "/api/peers")] = (200, {"local": {"name": "here"}, "peers": []})
+    answers[("GET", "/api/sessions")] = (200, [])
+    answers[("GET", "/api/peers/there/sessions")] = (200, [])
+    assert await bd.sessions(node="here") == []
+    assert await bd.sessions(node="there") == []
+    assert [s["path"] for s in seen] == [
+        "/api/peers",
+        "/api/sessions",
+        "/api/peers/there/sessions",
+    ]
+
+
+async def test_a_node_that_does_not_tell_its_name_still_forwards(daemon):
+    bd, seen, answers = daemon
+    answers[("GET", "/api/peers/there/sessions")] = (200, [])
+    assert await bd.sessions(node="there") == []
+    assert [s["path"] for s in seen] == ["/api/peers", "/api/peers/there/sessions"]
+
+
+async def test_a_profile_on_several_nodes_is_not_picked_silently(daemon, caplog):
+    bd, _, answers = daemon
+
+    def profiles(*items):
+        answers[("GET", "/api/mesh/overview")] = (
+            200,
+            {"local_node": {"name": "a"}, "profiles": [{"name": "work", **i} for i in items]},
+        )
+
+    a = {"node_name": "a", "modified_at_secs": 1}
+    b = {"node_name": "b", "modified_at_secs": 2}
+    profiles(a, b)
+    assert (await bd.find_profile("work", node="a"))["node_name"] == "a"
+    assert await bd.find_profile("work", node="c") is None
+    assert caplog.records == []
+    assert (await bd.find_profile("work"))["node_name"] == "b"
+    assert "several nodes (a, b)" in caplog.text
+    caplog.clear()
+    profiles({**a, "session_id": "s"}, b)
+    assert (await bd.find_profile("work"))["node_name"] == "a"
+    assert caplog.records == []

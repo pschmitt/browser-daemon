@@ -23,11 +23,14 @@ tabs and a page's login.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import quote
 
 import aiohttp
+
+_LOGGER = logging.getLogger(__name__)
 
 __all__ = [
     "BrowserDaemon",
@@ -150,6 +153,8 @@ class BrowserDaemon:
         accept: tuple[int, ...] = (),
         **kwargs: Any,
     ) -> tuple[int, Any]:
+        if node and self.local_node is None:
+            await self._learn_local_node()
         if node and node != self.local_node:
             path = f"/api/peers/{quote(node, safe='')}/{path.removeprefix('/api/').lstrip('/')}"
         headers = {SECRET_HEADER: self.secret} if self.secret else {}
@@ -173,6 +178,19 @@ class BrowserDaemon:
         except ValueError as err:
             raise BrowserDaemonError("browser-daemon sent an unreadable answer") from err
 
+    async def _learn_local_node(self) -> None:
+        """Ask for this node's own name: it is no peer of itself, so requests that
+        name it must not take the peer route."""
+        try:
+            data = await self._json("GET", "/api/peers")
+        except BrowserDaemonError as err:
+            if err.status is None:
+                raise
+            return  # Refused: the request itself tells why.
+        local = data.get("local") if isinstance(data, dict) else None
+        if isinstance(local, dict):
+            self.local_node = local.get("name")
+
     async def _json(self, method: str, path: str, **kwargs: Any) -> Any:
         return (await self._request(method, path, **kwargs))[1]
 
@@ -184,10 +202,29 @@ class BrowserDaemon:
         self.local_node = (data.get("local_node") or {}).get("name")
         return data
 
-    async def find_profile(self, name: str) -> dict[str, Any] | None:
-        """A profile of the mesh by name, with its `node_name` and `session_id`."""
+    async def find_profile(self, name: str, node: str | None = None) -> dict[str, Any] | None:
+        """A profile of the mesh by name, with its `node_name` and `session_id`.
+
+        Several nodes can have a profile of that name: `node` says which one is
+        meant. Without it the one whose browser runs is taken, else the one used
+        last, and a warning is logged when that was a guess.
+        """
         overview = await self.overview()
-        return next((p for p in overview.get("profiles", []) if p.get("name") == name), None)
+        found = [
+            p
+            for p in overview.get("profiles", [])
+            if p.get("name") == name and node in (None, p.get("node_name"))
+        ]
+        if not found:
+            return None
+        running = [p for p in found if p.get("session_id")]
+        if len(found) > 1 and len(running) != 1:
+            _LOGGER.warning(
+                "Profile %s is on several nodes (%s): name one with node=",
+                name,
+                ", ".join(sorted(str(p.get("node_name")) for p in found)),
+            )
+        return max(running or found, key=lambda p: p.get("modified_at_secs") or 0)
 
     # Runs
 

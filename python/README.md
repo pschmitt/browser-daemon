@@ -41,6 +41,8 @@ async with aiohttp.ClientSession() as http:
 - `overview()`, `find_profile()`, `sessions()`, `session()`, `create_session()`,
   `delete_session()`, `set_idle_timeout()`, `tabs()`, `open_tab()`,
   `close_tab()`, `export_auth()` (a page's cookies and storage; never log them).
+- `find_profile(name, node=...)`: name the node when several have a profile of
+  that name; otherwise the running or last used one is taken, with a warning.
 - `place_browser(profile=..., node=..., group=..., engine=...)` selects a
   matching node and moves an idle existing profile there. `create=True` permits
   a missing profile for a subsequent session or run; it reserves nothing.
