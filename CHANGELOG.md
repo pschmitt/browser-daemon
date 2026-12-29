@@ -91,6 +91,7 @@
 * Cloning a profile that is in use is refused; stop its session first.
 * Home Assistant: the default node and profile of the options now apply to
   `create_session` and `run`; they did nothing before.
+* Bundled rbw 2.63.0, and dependency updates.
 
 ## [0.24.1] - 2026-12-18
 
