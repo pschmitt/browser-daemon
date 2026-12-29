@@ -78,19 +78,20 @@ pub async fn playback_window(path: &Path, at: u64) -> std::io::Result<(Vec<Recor
     let size = file.metadata().await?.len();
     let mut reader = tokio::io::BufReader::new(file);
     let (mut low, mut high) = (0, size);
-    let mut line = String::new();
+    // Bytes: a probe can land inside a character.
+    let mut line = Vec::new();
     while high.saturating_sub(low) > 1024 * 1024 {
         let mid = low + (high - low) / 2;
         reader.seek(std::io::SeekFrom::Start(mid)).await?;
         line.clear();
-        reader.read_line(&mut line).await?; // skip the partial line
+        reader.read_until(b'\n', &mut line).await?; // skip the partial line
         let start = reader.stream_position().await?;
         line.clear();
-        if reader.read_line(&mut line).await? == 0 {
+        if reader.read_until(b'\n', &mut line).await? == 0 {
             high = mid;
             continue;
         }
-        match serde_json::from_str::<RecordingFrame>(&line) {
+        match serde_json::from_slice::<RecordingFrame>(&line) {
             Ok(frame) if frame.t <= at => low = start,
             _ => high = mid,
         }
@@ -100,10 +101,10 @@ pub async fn playback_window(path: &Path, at: u64) -> std::io::Result<(Vec<Recor
     let mut bytes = 0;
     loop {
         line.clear();
-        if reader.read_line(&mut line).await? == 0 {
+        if reader.read_until(b'\n', &mut line).await? == 0 {
             return Ok((frames, true));
         }
-        let Ok(frame) = serde_json::from_str::<RecordingFrame>(&line) else {
+        let Ok(frame) = serde_json::from_slice::<RecordingFrame>(&line) else {
             continue;
         };
         if frame.t <= at {

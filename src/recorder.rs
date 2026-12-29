@@ -2142,4 +2142,28 @@ mod playback_window_tests {
         }
         fs::remove_dir_all(dir).await.unwrap();
     }
+
+    #[tokio::test]
+    async fn a_probe_that_lands_inside_a_character_does_not_fail() {
+        let dir = std::env::temp_dir().join(format!("bd-seek-utf8-{}", Uuid::new_v4()));
+        fs::create_dir(&dir).await.unwrap();
+        let path = dir.join("frames.jsonl");
+        let mut data = Vec::new();
+        for t in 0..3000u64 {
+            let frame = RecordingFrame {
+                t,
+                url: None,
+                title: Some("\u{1f600}".repeat(250)),
+                data: "x".into(),
+            };
+            data.extend(serde_json::to_vec(&frame).unwrap());
+            data.push(b'\n');
+        }
+        fs::write(&path, data).await.unwrap();
+        for at in (0..3000).step_by(100) {
+            let (frames, _) = playback_window(&path, at).await.unwrap();
+            assert_eq!(frames[0].t, at);
+        }
+        fs::remove_dir_all(dir).await.unwrap();
+    }
 }
