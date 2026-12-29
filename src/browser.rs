@@ -48,6 +48,8 @@ pub struct BrowserConfig {
     pub chromium_adblock: Option<PathBuf>,
     /// Ad blocker add-on (uBlock Origin .xpi) installed into Firefox.
     pub firefox_adblock: Option<PathBuf>,
+    /// SingleFile's page script, for saving pages (see page_save.rs).
+    pub single_file: Option<PathBuf>,
     /// Upstream proxies sessions can choose from.
     pub proxies: Vec<Proxy>,
     /// PulseAudio for session audio; none: browsers play into the void.

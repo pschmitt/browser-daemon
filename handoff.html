@@ -382,6 +382,10 @@
   .sm-search output { min-width: 3.2em; text-align: right; font-variant-numeric: tabular-nums; color: var(--muted, inherit); }
   .sm-search select { margin-left: auto; min-width: 0; max-width: 55%; padding: 4px 6px; border: 1px solid var(--line); border-radius: 7px; background: var(--btn); color: inherit; font: inherit; }
   .sm-item:disabled { opacity: .4; }
+  .sf-icon .sf-page { fill: #00b4f0; stroke: none; }
+  .sf-icon .sf-fold { fill: #0084c8; stroke: none; }
+  .sf-icon .sf-badge { fill: #ffd93b; stroke: none; }
+  .sf-icon .sf-ink { stroke: #16305a; stroke-width: 1.6; }
   /* One menu style, the dashboard's: 44px rows, 15px text, 20px muted icons, 12px uppercase section labels.
      The phone sheet below keeps its own (larger) sizes. */
   #sessMenu, #profMenu, #sessPop, #tabContextMenu { min-width: 260px; padding: 6px; border-radius: 14px; }
@@ -848,6 +852,7 @@
   <button class="sm-item" id="smReopen" hidden><svg viewBox="0 0 24 24"><path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg><span id="smReopenText">Reopen closed tab</span></button>
   <button class="sm-item" id="settingsBtn" aria-haspopup="dialog"><svg viewBox="0 0 24 24"><path d="M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8z"/><path d="m19.4 15 .1.1a1.7 1.7 0 1 1-2.4 2.4l-.1-.1a1.7 1.7 0 0 0-2.9 1.2v.2a1.7 1.7 0 1 1-3.4 0v-.2a1.7 1.7 0 0 0-2.9-1.2l-.1.1a1.7 1.7 0 1 1-2.4-2.4l.1-.1a1.7 1.7 0 0 0-1.2-2.9H4a1.7 1.7 0 1 1 0-3.4h.2a1.7 1.7 0 0 0 1.2-2.9l-.1-.1a1.7 1.7 0 1 1 2.4-2.4l.1.1a1.7 1.7 0 0 0 2.9-1.2V2a1.7 1.7 0 1 1 3.4 0v.2a1.7 1.7 0 0 0 2.9 1.2l.1-.1a1.7 1.7 0 1 1 2.4 2.4l-.1.1a1.7 1.7 0 0 0 1.2 2.9h.2a1.7 1.7 0 1 1 0 3.4h-.2a1.7 1.7 0 0 0-1.2 2.9z"/></svg>Settings…</button>
   <button class="sm-item" id="smDownloads" hidden><svg viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5M5 21h14"/></svg><span id="smDownloadsText">Downloads</span></button>
+  <button class="sm-item" id="smSavePage" title="Download this page as one HTML file that looks the same offline (SingleFile)" hidden><svg class="sf-icon" viewBox="0 0 24 24"><path class="sf-page" d="M5 2.5h8.5L19 8v11.5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-15a2 2 0 0 1 2-2z"/><path class="sf-fold" d="M13.5 2.5 19 8h-4a1.5 1.5 0 0 1-1.5-1.5z"/><path class="sf-ink" d="M6.5 11h7M6.5 14.5h4.5"/><circle class="sf-badge" cx="17" cy="17" r="5.5"/><path class="sf-ink" d="M17 14v6m-2.5-2.5L17 20l2.5-2.5"/></svg><span id="smSavePageText">Save page</span></button>
   <button class="sm-item" id="smShare" title="A link anyone can open to see this session, without signing in"><svg viewBox="0 0 24 24"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.6 10.5 6.8-4M8.6 13.5l6.8 4"/></svg><span id="smShareText">Share…</span></button>
   <button class="sm-item" id="smNotes"><svg viewBox="0 0 24 24"><path d="M5 3h10l4 4v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M14 3v5h5M7 12h8M7 16h6"/></svg><span id="smNotesText">Notes…</span></button>
  <button class="sm-item" id="smSave" hidden title="Keep this session's logins, cookies and storage as a new profile"><svg viewBox="0 0 24 24"><path d="M5 4h11l3 3v13H5zM8 4v5h7V4M8 20v-6h8v6"/></svg>Save as profile…</button>
@@ -5613,6 +5618,35 @@ $("smDevtools").addEventListener("click", () => {
   window.open(`/devtools/frontend/${encodeURIComponent(target.sessionId)}/inspector.html?${scheme}=${encodeURIComponent(page)}`, "_blank", "noopener");
 });
 
+// The tab as one HTML file (SingleFile, on the node), downloaded here.
+$("smSavePage").addEventListener("click", async () => {
+  if (!target?.sessionId || !pageId || $("smSavePage").disabled) return;
+  toggleSessMenu(false);
+  $("smSavePage").disabled = true;
+  $("smSavePageText").textContent = "Saving page…";
+  toast("Saving the page…", 120000);
+  try {
+    const res = await fetch(`/api/pages/${encodeURIComponent(pageId)}/save`, {
+      method: "POST", headers: authHeaders({ "Content-Type": "application/json" }), body: JSON.stringify({ session_id: target.sessionId }),
+    });
+    const page = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(page.error || res.statusText);
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([page.html], { type: "text/html" }));
+    a.download = page.name;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+    toast(`Saved ${page.name}` + (page.failed ? ` (${page.failed} of its files could not be loaded)` : ""), 4000);
+  } catch (err) {
+    toast(/^could not/i.test(err.message) ? err.message : `Could not save the page: ${err.message}`, 6000);
+  } finally {
+    $("smSavePage").disabled = false;
+    $("smSavePageText").textContent = "Save page";
+  }
+});
+
 // The profile chip's own menu: what belongs to the profile (its default tabs, its name),
 // not the session's controls.
 let profileInfo = null;
@@ -6963,6 +6997,7 @@ function renderSession() {
   setEngineIcon($("smEngine"), sess.engine);
   $("smRename").hidden = false; $("smSecProfile").hidden = false;
   $("smDevtools").hidden = (sess.engine || "chromium") !== "chromium";
+  $("smSavePage").hidden = false;
   $("smTitle").textContent = sess.name || (sess.profile ? `Profile ${sess.profile}` : "Session");
   // The profile (or "Throwaway") in the tab bar; the latter offers to keep the data.
   E.profChip.hidden = false;
@@ -7043,7 +7078,7 @@ function renderSharedSession() {
   }
   $('smStatus').classList.toggle('companion-missing', companionMissing);
   setEngineIcon($('smEngine'), sharedBrowser.browser);
-  for (const id of ['smLayout', 'forceBtn', 'smProxyRow', 'smNotes', 'smSave', 'smDevtools', 'smStreamRow']) $(id).hidden = true;
+  for (const id of ['smLayout', 'forceBtn', 'smProxyRow', 'smNotes', 'smSave', 'smSavePage', 'smDevtools', 'smStreamRow']) $(id).hidden = true;
   $('smShare').disabled = !sharedBrowser.public_share;
   $('smShare').title = sharedBrowser.public_share ? 'Create or manage a public link' : 'Enable Allow public links in the browser extension';
   $('pubPill').hidden = !sharedPublicShare || !sharedBrowser.public_share;

@@ -5,6 +5,7 @@
   # crane's library for this nixpkgs (`crane.mkLib pkgs`).
   craneLib,
   installShellFiles,
+  callPackage,
   # Git commit of the flake, shown in `--version` and the dashboard's About (null: unknown).
   rev ? null,
 }:
@@ -98,7 +99,11 @@ craneLib.buildPackage (
   common
   // {
     cargoArtifacts = deps;
-    env = lib.optionalAttrs (rev != null) { BROWSER_DAEMON_REV = rev; };
+    env = {
+      # The default of `--single-file`.
+      BROWSER_DAEMON_SINGLE_FILE = "${callPackage ./single-file.nix { }}/single-file.js";
+    }
+    // lib.optionalAttrs (rev != null) { BROWSER_DAEMON_REV = rev; };
 
     nativeBuildInputs = [ installShellFiles ];
 

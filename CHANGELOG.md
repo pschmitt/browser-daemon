@@ -4,6 +4,9 @@
 
 ### Added
 
+* **Save page** in the live view's session menu downloads the tab as one self-contained
+  HTML file, made by SingleFile ([Save page](docs/live-view.md#save-page)). Agents have
+  it as `browser_save_page`.
 * Agents can have a label, icon and color of your own (`--agents-file`,
   `services.browser-daemon.agentLooks.agents`), so accounts of one agent can be told
   apart in the dashboard, the live view, `session list` and the TUI, which has their

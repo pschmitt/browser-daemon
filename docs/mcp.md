@@ -12,6 +12,7 @@
 - `browser_export_auth` and `browser_fetch` (only with `--allow-export`): hand the login of a page (cookies, storage values) to the agent's other tools, or use it for one HTTP request, without the agent seeing it. See [Logins](#logins-browser_export_auth-and-browser_fetch).
 - `browser_secret_to_file` (only with `--allow-export`): take a secret a page shows (a client secret displayed once, an API key, a recovery code) into a private file, without the agent seeing it. See [A secret shown on a page](#a-secret-shown-on-a-page-browser_secret_to_file).
 - `browser_network_har`: record the traffic of the browser and save it as a HAR file. See [Network recording](#network-recording-browser_network_har).
+- `browser_save_page`: save the page as one self-contained HTML file. See [Saving a page](#saving-a-page-browser_save_page).
 - `browser_flight_recorder`: keep a rolling video of the last seconds of the browser and save it as a recording. See [Flight recorder](#flight-recorder-browser_flight_recorder).
 - `browser_take_screenshot`: the safe screenshot, with passwords, card fields, one-time codes, filled inputs and filled secrets blacked out; it replaces Playwright MCP's tool of that name. See [Screenshots](#screenshots-browser_take_screenshot-and-browser_take_screenshot_unsafe).
 - `browser_take_screenshot_unsafe`: Playwright MCP's own, uncensored screenshot (same arguments), for when the censored one gets in the way of the task. Not offered with `--censor-screenshots`.
@@ -143,6 +144,10 @@ When a wall is found, the server polls for up to `--challenge-wait` seconds (def
 - Entries have timings where Playwright knows them. Text response bodies (text, JSON, XML, JavaScript, form data) are kept up to 256 KiB each and 16 MiB in all; at most 2000 requests are kept, the rest are counted. Posted bodies are not recorded.
 - Credentials are replaced with `[redacted]`: the values of `Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, and any header whose name contains `token`, `secret`, `auth`, `api-key`, `csrf`, `xsrf` or `session`; the values of cookies; parameters of addresses (the request's, and those in `Location`, `Content-Location`, `Referer` and `Refresh`) and of form-encoded answers whose names contain `token`, `code`, `pass`, `key`, `secret`, `sig`, `auth`, `session`, `jwt`, `otp` or `credential`; secret-looking fields of JSON bodies. JSON that cannot be parsed (cut off at the cap) is left out. HTTP/2 pseudo-headers are dropped. Values filled with `browser_fill_secret` are masked like everywhere else. Other bodies (HTML, scripts) are kept as they are: treat the file as sensitive.
 - The file and its directory are readable by the user only (0600, 0700).
+
+## Saving a page: `browser_save_page`
+
+`browser_save_page` saves the current page as one HTML file that looks the same offline, as [Save page](live-view.md#save-page) in the live view does. It writes `pages/<title>-<timestamp>-<id>.html` in the output directory (`--output-dir`), readable by the user only (0600, directory 0700), and returns the path, the size and how many of the page's files could not be loaded. The page is saved as it is at that moment, so dismiss a cookie banner first. `scroll: false` skips scrolling through it before. Values filled with `browser_fill_secret` are masked.
 
 ## Flight recorder: `browser_flight_recorder`
 

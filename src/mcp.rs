@@ -27,6 +27,8 @@
 //! after a while, or used for one HTTP request here. The values are masked in
 //! all later results, as filled secrets are.
 
+mod save_page;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -647,6 +649,7 @@ fn own_tools_with(
         }, "additionalProperties": false},
         "annotations": {"title": "Record network traffic (HAR)", "readOnlyHint": false}
     }));
+    tools.push(save_page::tool());
     tools.push(json!({
         "name": "browser_flight_recorder",
         "description": "Keep a rolling video of the last seconds of this browser, so that something that just went wrong can be shown to the user afterwards. `start` begins buffering (`seconds`: how much to keep, default 60), `stop` stops it, `status` says whether it runs, `save` stores the buffered seconds as a recording the user can watch in the dashboard and returns its id.",
@@ -1424,6 +1427,10 @@ impl State {
                     Err(e) => text_result(self.mask(&e), true),
                 })
             }
+            "browser_save_page" => Ok(match self.save_page(&args).await {
+                Ok(text) => text_result(text, false),
+                Err(error) => text_result(error, true),
+            }),
             "browser_network_har" => Ok(match self.network_har(&args).await {
                 Ok(text) => text_result(text, false),
                 Err(e) => text_result(e, true),
@@ -4056,13 +4063,14 @@ fn active_recording(ov: &MeshOverview, session: &str) -> Option<(String, String)
 /// Adds the behaviour hints MCP clients use to decide what needs confirming:
 /// (name, read only, destructive, idempotent, open world). Tools not listed keep what they have.
 fn apply_hints(tools: &mut [Value]) {
-    const HINTS: [(&str, bool, bool, bool, bool); 21] = [
+    const HINTS: [(&str, bool, bool, bool, bool); 22] = [
         ("browser_status", true, false, true, false),
         ("browser_profile_tabs", true, false, true, false),
         ("browser_use", false, true, false, false),
         ("browser_shared_nodes", true, false, true, false),
         ("browser_shared_command", false, true, false, true),
         ("browser_network_har", false, false, false, false),
+        ("browser_save_page", false, false, false, false),
         ("browser_flight_recorder", false, false, false, false),
         ("browser_set_topic", false, false, true, false),
         ("browser_live_link", true, false, true, false),
@@ -4526,6 +4534,11 @@ fn censor_selectors(cats: &[Censor]) -> Vec<String> {
         }
     }
     sels
+}
+
+/// The fields whose values a saved page leaves out (see page_save.rs).
+pub(crate) fn private_field_selectors() -> Vec<String> {
+    censor_selectors(&[Censor::Passwords, Censor::Cards, Censor::Otp])
 }
 
 /// What `SHOT_JS` is told: no secret in it, as Playwright MCP echoes scripts.

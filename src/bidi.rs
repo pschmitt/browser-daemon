@@ -169,7 +169,11 @@ impl BidiHub {
 
     pub async fn connect(port: u16) -> Result<Arc<Self>, BoxError> {
         let url = format!("ws://127.0.0.1:{}/session", port);
-        let (ws, _) = tokio_tungstenite::connect_async_with_config(&url, None, true).await?;
+        // A file of a page comes in one piece (see page_save.rs).
+        let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+            .max_frame_size(Some(64 << 20));
+        let (ws, _) =
+            tokio_tungstenite::connect_async_with_config(&url, Some(config), true).await?;
         let (mut write, mut read) = ws.split();
 
         let new_cmd = json!({

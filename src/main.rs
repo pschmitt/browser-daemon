@@ -37,6 +37,7 @@ mod notes;
 mod oidc;
 mod overview;
 mod page_input;
+mod page_save;
 mod pages;
 mod passkeys;
 mod passkeys_api;
@@ -391,6 +392,13 @@ pub struct Args {
 
     #[arg(long, help = "Ad blocker add-on (uBlock Origin .xpi) for Firefox")]
     pub firefox_adblock: Option<PathBuf>,
+
+    #[arg(
+        long,
+        default_value = option_env!("BROWSER_DAEMON_SINGLE_FILE"),
+        help = "SingleFile's page script (single-file.js), for saving pages as one HTML file; the Nix package brings its own"
+    )]
+    pub single_file: Option<PathBuf>,
 
     #[arg(
         long,
@@ -827,6 +835,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         max_session_memory_mb: args.max_session_memory_mb,
         chromium_adblock,
         firefox_adblock: args.firefox_adblock,
+        single_file: args.single_file,
         proxies,
         chromium_gpu: args.chromium_gpu == ChromiumGpuArg::Vulkan,
         video: match (args.video_encoder, args.display_mode) {
@@ -1417,6 +1426,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .route("/api/sessions/{id}/agent", get(api_session_agent))
         .route("/api/pages/{page_id}/auth", post(api_page_auth))
+        .route("/api/pages/{page_id}/save", post(page_save::api_page_save))
         .route(
             "/api/extension/nodes/{id}/tabs/{tab}/auth",
             post(api_extension_auth),
