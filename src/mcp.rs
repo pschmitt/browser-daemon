@@ -3212,7 +3212,12 @@ fn secret_field(name: &str) -> bool {
 /// its query as HAR `queryString`.
 fn mask_url(address: &str) -> (String, Vec<Value>) {
     let Ok(mut parsed) = url::Url::parse(address) else {
-        return (address.to_string(), Vec::new());
+        // A relative address (`Location: /cb?code=…`), or one after other text (`Refresh`).
+        let address = address.split('#').next().unwrap_or_default();
+        return match address.split_once('?') {
+            Some((path, query)) => (format!("{path}?{}", mask_form(query)), Vec::new()),
+            None => (address.to_string(), Vec::new()),
+        };
     };
     parsed.set_fragment(None);
     let pairs: Vec<(String, String)> = parsed
@@ -3240,6 +3245,22 @@ fn mask_url(address: &str) -> (String, Vec<Value>) {
     (parsed.to_string(), query)
 }
 
+/// Form-encoded text with the values of secret-looking fields masked.
+fn mask_form(text: &str) -> String {
+    let mut out = url::form_urlencoded::Serializer::new(String::new());
+    for (k, v) in url::form_urlencoded::parse(text.as_bytes()) {
+        out.append_pair(&k, if secret_param(&k) { REDACTED } else { &v });
+    }
+    out.finish()
+}
+
+/// A header whose value is, or holds, an address.
+fn address_header(name: &str) -> bool {
+    ["location", "content-location", "referer", "refresh"]
+        .iter()
+        .any(|h| name.eq_ignore_ascii_case(h))
+}
+
 /// HAR headers with secret values replaced, and the cookies of `Cookie` and
 /// `Set-Cookie` as HAR cookies without values.
 fn har_headers(raw: &Value) -> (Vec<Value>, Vec<Value>) {
@@ -3257,7 +3278,13 @@ fn har_headers(raw: &Value) -> (Vec<Value>, Vec<Value>) {
         if name.starts_with(':') {
             continue;
         }
-        let value = if secret_header(name) { REDACTED } else { value };
+        let value = if secret_header(name) {
+            REDACTED.to_string()
+        } else if address_header(name) {
+            mask_url(value).0
+        } else {
+            value.to_string()
+        };
         headers.push(json!({ "name": name, "value": value }));
     }
     (headers, cookies)
@@ -3285,9 +3312,13 @@ fn mask_json(v: &mut Value) {
     }
 }
 
-/// A response body for the file: JSON gets its secret fields masked; JSON that
-/// cannot be parsed (cut off at the size cap) is left out, as it cannot be masked.
+/// A response body for the file: JSON and form data (a token endpoint's answer) get
+/// their secret fields masked; JSON that cannot be parsed (cut off at the size cap)
+/// is left out, as it cannot be masked.
 fn har_body(text: &str, mime: &str) -> Option<String> {
+    if mime.contains("x-www-form-urlencoded") {
+        return Some(mask_form(text));
+    }
     if !mime.contains("json") {
         return Some(text.to_string());
     }
@@ -5076,6 +5107,44 @@ mod tests {
         );
         assert!(har_body(r#"{"access_token":"x"#, "application/json").is_none());
         assert_eq!(har_body("<p>hi</p>", "text/html").unwrap(), "<p>hi</p>");
+        assert_eq!(
+            har_body(
+                "access_token=t0k&scope=read&refresh_token=r3f",
+                "application/x-www-form-urlencoded"
+            )
+            .unwrap(),
+            "access_token=%5Bredacted%5D&scope=read&refresh_token=%5Bredacted%5D"
+        );
+    }
+
+    #[test]
+    fn addresses_in_har_headers_are_masked() {
+        let (headers, _) = har_headers(&json!([
+            { "name": "Location", "value": "https://a.test/cb?code=c0de&state=ok#access_token=t0k" },
+            { "name": "location", "value": "/cb?state=ok&code=c0de#id_token=t0k" },
+            { "name": "Referer", "value": "https://a.test/cb?code=c0de" },
+            { "name": "Refresh", "value": "0; url=https://a.test/cb?code=c0de" },
+            { "name": "Content-Location", "value": "/plain" },
+        ]));
+        let values: Vec<_> = headers
+            .iter()
+            .map(|h| h["value"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            values,
+            [
+                "https://a.test/cb?code=%5Bredacted%5D&state=ok",
+                "/cb?state=ok&code=%5Bredacted%5D",
+                "https://a.test/cb?code=%5Bredacted%5D",
+                "0; url=https://a.test/cb?code=%5Bredacted%5D",
+                "/plain",
+            ]
+        );
+        // The redirect address too, relative ones included.
+        let raw = json!({ "entries": [{ "url": "https://a.test/", "status": 302,
+            "resH": [{ "name": "Location", "value": "/cb?code=c0de#access_token=t0k" }] }] });
+        let har = build_har(&raw).0.to_string();
+        assert!(!har.contains("c0de") && !har.contains("t0k"), "{har}");
     }
 
     #[test]
