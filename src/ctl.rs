@@ -334,7 +334,7 @@ pub(crate) async fn new_remote_tab(
         let node = c.node_or_local(node)?;
         let response = c
             .call(
-                c.req(Method::POST, &c.api(&node, "/sessions"))
+                c.slow(Method::POST, &c.api(&node, "/sessions"))
                     .json(&json!({ "persistent": true })),
             )
             .await?;
@@ -479,6 +479,9 @@ fn enc(s: &str) -> String {
         .replace('+', "%20")
 }
 
+/// As long as a node waits for a peer's slowest answers.
+const SLOW: Duration = Duration::from_secs(3600);
+
 impl Client {
     async fn connect(conn: &Conn) -> R<Self> {
         let http = reqwest::Client::builder()
@@ -530,6 +533,12 @@ impl Client {
             req = req.header("X-Browser-Cluster-Secret", s);
         }
         req
+    }
+
+    /// A request that may take as long as the daemon needs: starting or stopping a
+    /// browser, or copying and packing a profile.
+    fn slow(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
+        self.req(method, path).timeout(SLOW)
     }
 
     /// Send, fail with the API's own message, return the JSON answer (null when empty).
@@ -1026,7 +1035,7 @@ pub async fn session(args: SessionArgs) -> R<()> {
                 )
                 .await?
             } else {
-                c.call(c.req(Method::POST, &c.api(&node, "/sessions")).json(&body))
+                c.call(c.slow(Method::POST, &c.api(&node, "/sessions")).json(&body))
                     .await?
             };
             let created = if a.ephemeral_node {
@@ -1090,7 +1099,7 @@ pub async fn session(args: SessionArgs) -> R<()> {
             }
             for s in targets {
                 let path = c.api(&s.node_name, &format!("/sessions/{}", s.session.id));
-                match c.call(c.req(Method::DELETE, &path)).await {
+                match c.call(c.slow(Method::DELETE, &path)).await {
                     Ok(_) => c.say(
                         json!({ "stopped": s.session.id, "name": s.session.name, "node": s.node_name }),
                         format!("stopped {} ({})", s.session.name, s.node_name),
@@ -1127,7 +1136,7 @@ pub async fn session(args: SessionArgs) -> R<()> {
             let client = &c;
             let results = futures_util::future::join_all(sessions.iter().map(|s| {
                 let path = c.api(&s.node_name, &format!("/sessions/{}", s.session.id));
-                async move { client.call(client.req(Method::DELETE, &path)).await }
+                async move { client.call(client.slow(Method::DELETE, &path)).await }
             }))
             .await;
             let mut tally = Tally::new(sessions.len());
@@ -1356,7 +1365,7 @@ pub async fn session(args: SessionArgs) -> R<()> {
             let v = c
                 .call(
                     c.req(Method::POST, &path)
-                        .timeout(Duration::from_secs(300))
+                        .timeout(SLOW)
                         .json(&json!({ "name": name })),
                 )
                 .await?;
@@ -1864,7 +1873,7 @@ pub async fn profile(args: ProfileArgs) -> R<()> {
                 body["labels"] = json!(labels)
             }
             let v = c
-                .call(c.req(Method::POST, &c.api(&node, "/profiles")).json(&body))
+                .call(c.slow(Method::POST, &c.api(&node, "/profiles")).json(&body))
                 .await?;
             done(&c, v, &format!("created {name} on {node}"));
         }
@@ -1977,7 +1986,7 @@ pub async fn profile(args: ProfileArgs) -> R<()> {
             );
             let v = c
                 .call(
-                    c.req(Method::POST, &path)
+                    c.slow(Method::POST, &path)
                         .json(&json!({ "target_name": new_name })),
                 )
                 .await?;
@@ -2001,7 +2010,7 @@ pub async fn profile(args: ProfileArgs) -> R<()> {
                 &p.node_name,
                 &format!("/profiles/{}?force={force}", enc(&p.profile.name)),
             );
-            let v = c.call(c.req(Method::DELETE, &path)).await?;
+            let v = c.call(c.slow(Method::DELETE, &path)).await?;
             done(&c, v, "deleted");
         }
         ProfileCmd::Clear {
@@ -2027,7 +2036,7 @@ pub async fn profile(args: ProfileArgs) -> R<()> {
                     !no_backup
                 ),
             );
-            let v = c.call(c.req(Method::POST, &path)).await?;
+            let v = c.call(c.slow(Method::POST, &path)).await?;
             done(&c, v, "cleared");
         }
         ProfileCmd::Backup(cmd) => backup(&c, cmd).await?,
@@ -2070,11 +2079,7 @@ pub async fn profile(args: ProfileArgs) -> R<()> {
                 &format!("/profiles/{}/import?overwrite={overwrite}", enc(&name)),
             );
             let v = c
-                .call(
-                    c.req(Method::POST, &path)
-                        .timeout(Duration::from_secs(3600))
-                        .body(data),
-                )
+                .call(c.req(Method::POST, &path).timeout(SLOW).body(data))
                 .await?;
             done(&c, v, &format!("imported {name} on {node}"));
         }
@@ -2113,11 +2118,7 @@ pub async fn profile(args: ProfileArgs) -> R<()> {
                 &format!("/profiles/{}/transfer", enc(&p.profile.name)),
             );
             let v = c
-                .call(
-                    c.req(Method::POST, &path)
-                        .timeout(Duration::from_secs(3600))
-                        .json(&body),
-                )
+                .call(c.req(Method::POST, &path).timeout(SLOW).json(&body))
                 .await?;
             done(&c, v, "transferred");
         }
@@ -2198,7 +2199,7 @@ async fn backup(c: &Client, cmd: BackupCmd) -> R<()> {
                 &format!("/profiles/{}/backups", enc(&p.profile.name)),
             );
             let v = c
-                .call(c.req(Method::POST, &path).json(&json!({ "label": label })))
+                .call(c.slow(Method::POST, &path).json(&json!({ "label": label })))
                 .await?;
             if c.json {
                 c.print_json(&v);
@@ -2228,12 +2229,7 @@ async fn backup(c: &Client, cmd: BackupCmd) -> R<()> {
                     enc(&backup)
                 ),
             );
-            let v = c
-                .call(
-                    c.req(Method::POST, &path)
-                        .timeout(Duration::from_secs(3600)),
-                )
-                .await?;
+            let v = c.call(c.req(Method::POST, &path).timeout(SLOW)).await?;
             done(c, v, "restored");
         }
         BackupCmd::Delete {
@@ -2461,7 +2457,7 @@ pub async fn recording(args: RecordingArgs) -> R<()> {
         RecordingCmd::Vacuum { node } => {
             let node = c.node_or_local(node.as_deref())?;
             let v = c
-                .call(c.req(Method::POST, &c.api(&node, "/recordings/vacuum")))
+                .call(c.slow(Method::POST, &c.api(&node, "/recordings/vacuum")))
                 .await?;
             c.print_json(&v);
         }
@@ -2540,7 +2536,7 @@ pub async fn save_stream(res: reqwest::Response, file: &std::path::Path, force: 
 async fn export_to(c: &Client, path: &str, file: &std::path::Path, force: bool) -> R<()> {
     let res = c
         .req(Method::GET, path)
-        .timeout(Duration::from_secs(3600))
+        .timeout(SLOW)
         .send()
         .await
         .map_err(|e| format!("{}: {e}", c.base))?;

@@ -116,6 +116,10 @@ def read_secret(path: str = DEFAULT_SECRET_FILE) -> str | None:
         return None
 
 
+#: Seconds to wait for a browser to start or stop: more than a node waits for a peer.
+BROWSER_TIMEOUT = 300
+
+
 class BrowserDaemon:
     """A node of the mesh. Requests for other nodes go through it (`node=`)."""
 
@@ -356,13 +360,19 @@ class BrowserDaemon:
             "/api/sessions",
             node=node,
             json={k: v for k, v in body.items() if v is not None},
+            timeout=max(self.timeout, BROWSER_TIMEOUT),
         )
         if placed is not None:
             result["node_name"] = node
         return result
 
     async def delete_session(self, session_id: str, node: str | None = None) -> None:
-        await self._request("DELETE", f"/api/sessions/{quote(session_id, safe='')}", node=node)
+        await self._request(
+            "DELETE",
+            f"/api/sessions/{quote(session_id, safe='')}",
+            node=node,
+            timeout=max(self.timeout, BROWSER_TIMEOUT),
+        )
 
     async def set_idle_timeout(
         self, session_id: str, minutes: int, node: str | None = None

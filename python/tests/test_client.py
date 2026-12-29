@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 
 import aiohttp
 import pytest
@@ -243,3 +244,22 @@ def test_the_secret_is_read_from_its_file(tmp_path):
     path.write_text("abc\n")
     assert read_secret(str(path)) == "abc"
     assert read_secret(str(tmp_path / "missing")) is None
+
+
+async def test_starting_and_stopping_a_browser_may_take_longer_than_other_requests(daemon):
+    bd, _, answers = daemon
+    answers[("POST", "/api/sessions")] = (201, {"id": "abc"})
+    answers[("DELETE", "/api/sessions/abc")] = (204, None)
+    answers[("GET", "/api/sessions")] = (200, [])
+    waits = []
+    request = bd.session.request
+
+    def spy(*args, **kwargs):
+        waits.append(kwargs["timeout"].total)
+        return request(*args, **kwargs)
+
+    bd.session = SimpleNamespace(request=spy)
+    await bd.create_session()
+    await bd.delete_session("abc")
+    await bd.sessions()
+    assert waits == [300, 300, 30]

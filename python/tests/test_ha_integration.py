@@ -629,3 +629,14 @@ async def test_a_node_silent_at_startup_only_sets_its_baseline(session_events):
     assert await session_events({}, peer={"status": "unreachable"}) == []
     assert await session_events({"a": "peer"}, peer={}) == []
     assert await session_events({"a": "peer", "b": "peer"}, peer={}) == [("started", "b")]
+
+
+@pytest.mark.asyncio
+async def test_api_waits_long_for_browsers_and_storage():
+    http = FakeHttpSession(FakeResponse(200, {}))
+    client = api.BrowserDaemonClient(http, "http://daemon.test", cluster_secret="secret")
+    await client.async_create_session()
+    await client.async_delete_session("session")
+    await client.async_clear_profile("work")
+    await client.async_vacuum_recordings()
+    assert [r["timeout"].total for r in http.requests] == [300, 300, 3600, 3600]

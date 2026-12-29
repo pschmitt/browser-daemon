@@ -15,6 +15,11 @@ from homeassistant.exceptions import HomeAssistantError
 
 _LOGGER = logging.getLogger(__name__)
 
+# Seconds to wait for a browser to start or stop, and for work on a whole profile or
+# all recordings: more than a node waits for a peer.
+BROWSER_TIMEOUT = 300
+STORAGE_TIMEOUT = 3600
+
 
 class BrowserDaemonError(HomeAssistantError):
     """Base exception for Browser Daemon."""
@@ -333,7 +338,11 @@ class BrowserDaemonClient:
             payload["default_tabs"] = default_tabs
 
         resp = await self._async_request(
-            "POST", "/api/sessions", node=node, json=payload, timeout=30
+            "POST",
+            "/api/sessions",
+            node=node,
+            json=payload,
+            timeout=BROWSER_TIMEOUT,
         )
         if resp.status not in (200, 201):
             text = await resp.text()
@@ -439,7 +448,10 @@ class BrowserDaemonClient:
     ) -> bool:
         """Stop/delete an active session."""
         resp = await self._async_request(
-            "DELETE", f"/api/sessions/{session_id}", node=node
+            "DELETE",
+            f"/api/sessions/{session_id}",
+            node=node,
+            timeout=BROWSER_TIMEOUT,
         )
         if resp.status in (200, 204):
             return True
@@ -484,7 +496,10 @@ class BrowserDaemonClient:
     async def async_clear_profile(self, name: str, node: str | None = None) -> bool:
         """Reset profile data and cookies."""
         resp = await self._async_request(
-            "POST", f"/api/profiles/{quote(name)}/clear", node=node, timeout=20
+            "POST",
+            f"/api/profiles/{quote(name)}/clear",
+            node=node,
+            timeout=STORAGE_TIMEOUT,
         )
         if resp.status in (200, 204):
             return True
@@ -583,7 +598,9 @@ class BrowserDaemonClient:
 
     async def async_vacuum_recordings(self, node: str | None = None) -> dict[str, Any]:
         """Trigger vacuum of stale recordings."""
-        resp = await self._async_request("POST", "/api/recordings/vacuum", node=node)
+        resp = await self._async_request(
+            "POST", "/api/recordings/vacuum", node=node, timeout=STORAGE_TIMEOUT
+        )
         if resp.status != 200:
             raise BrowserDaemonError(f"Vacuum failed: HTTP {resp.status}")
         return await resp.json()

@@ -98,6 +98,9 @@ fn scheme_label(v: Option<ColorScheme>) -> &'static str {
 /// Stands for the text typed into a prompt, in an action's path, body or label.
 const INPUT: &str = "$INPUT";
 
+/// As long as a node waits for a peer's slowest answers.
+const SLOW: Duration = Duration::from_secs(3600);
+
 /// A request to the API, to be sent when chosen.
 #[derive(Clone)]
 struct Call {
@@ -111,7 +114,7 @@ struct Call {
     upload: Option<String>,
     /// File the answer is written to.
     save_to: Option<String>,
-    /// Takes a while (archives).
+    /// Takes a while (starting or stopping a browser, copies, archives).
     long: bool,
 }
 
@@ -1238,7 +1241,8 @@ impl App {
                         &node,
                         "/sessions",
                     )
-                    .body(json!({ "persistent": true })),
+                    .body(json!({ "persistent": true }))
+                    .long(),
                 ))
             }
             (Tab::Profiles, KeyCode::Enter | KeyCode::Char('o')) => {
@@ -1807,7 +1811,8 @@ impl App {
                         &p.node_name,
                         format!("{base}/clone"),
                     )
-                    .body(json!({ "target_name": INPUT })),
+                    .body(json!({ "target_name": INPUT }))
+                    .long(),
                 ),
             ),
         ));
@@ -2072,7 +2077,7 @@ impl App {
         let url = self.api(&call.node, &call.path);
         let mut req = self.request(call.method.clone(), &url);
         if call.long {
-            req = req.timeout(Duration::from_secs(3600));
+            req = req.timeout(SLOW);
         }
         if let Some(ref body) = call.body {
             req = req.json(body);
@@ -2099,9 +2104,7 @@ impl App {
     fn play(&mut self, node: &str, id: &str, here: bool) {
         if here {
             let url = self.api(node, &format!("/recordings/{id}/export.webm"));
-            let req = self
-                .request(Method::GET, &url)
-                .timeout(Duration::from_secs(3600));
+            let req = self.request(Method::GET, &url).timeout(SLOW);
             self.set_status("Fetching the recording…", false);
             self.pending += 1;
             let tx = self.tx.clone();
@@ -2126,9 +2129,7 @@ impl App {
         };
         let args: Vec<String> = words.collect();
         let url = self.api(node, &format!("/recordings/{id}/export.webm"));
-        let req = self
-            .request(Method::GET, &url)
-            .timeout(Duration::from_secs(3600));
+        let req = self.request(Method::GET, &url).timeout(SLOW);
         let label = "Fetching the recording".to_string();
         self.set_status(format!("{label}…"), false);
         self.pending += 1;
@@ -2213,7 +2214,7 @@ impl App {
             .iter()
             .map(|(n, id)| {
                 let url = self.api(n, &format!("/sessions/{id}"));
-                self.request(Method::DELETE, &url)
+                self.request(Method::DELETE, &url).timeout(SLOW)
             })
             .collect();
         let tx = self.tx.clone();
@@ -2268,7 +2269,8 @@ impl App {
                 "",
                 Action::Api(
                     Call::new("Backing up", Method::POST, &node, format!("{base}/backups"))
-                        .body(json!({ "label": INPUT })),
+                        .body(json!({ "label": INPUT }))
+                        .long(),
                 ),
             ),
         )];
@@ -2330,12 +2332,15 @@ impl App {
                     "Wipe cookies and logins of {}? A safety backup is kept.",
                     p.profile.name
                 ),
-                Action::Api(Call::new(
-                    "Clearing",
-                    Method::POST,
-                    &node,
-                    format!("{base}/clear?backup=true{force}"),
-                )),
+                Action::Api(
+                    Call::new(
+                        "Clearing",
+                        Method::POST,
+                        &node,
+                        format!("{base}/clear?backup=true{force}"),
+                    )
+                    .long(),
+                ),
             ),
         ));
         items.push(item(
@@ -2585,7 +2590,8 @@ impl App {
                         &node,
                         "/sessions",
                     )
-                    .body(body),
+                    .body(body)
+                    .long(),
                 )
             }
             FormKind::Profile => {
@@ -2610,7 +2616,8 @@ impl App {
                         &node,
                         "/profiles",
                     )
-                    .body(body),
+                    .body(body)
+                    .long(),
                 )
             }
         }
@@ -2848,12 +2855,15 @@ fn session_call(s: &MeshSession, label: &str, verb: &str) -> Action {
 fn stop_session(s: &MeshSession) -> Action {
     confirm_then(
         format!("Stop {} on {}?", s.session.name, s.node_name),
-        Action::Api(Call::new(
-            "Stopping session",
-            Method::DELETE,
-            &s.node_name,
-            format!("/sessions/{}", s.session.id),
-        )),
+        Action::Api(
+            Call::new(
+                "Stopping session",
+                Method::DELETE,
+                &s.node_name,
+                format!("/sessions/{}", s.session.id),
+            )
+            .long(),
+        ),
     )
 }
 
@@ -2996,6 +3006,7 @@ fn launch_profile(p: &MeshProfile) -> Action {
                 &p.node_name,
                 "/sessions",
             )
+            .long()
             .body(json!({
                 "profile": profile_key(p),
                 "engine": p.profile.engine,
@@ -3013,6 +3024,7 @@ fn launch_profile_blank(p: &MeshProfile) -> Action {
             &p.node_name,
             "/sessions",
         )
+        .long()
         .body(json!({
             "profile": profile_key(p),
             "engine": p.profile.engine,
@@ -3045,12 +3057,15 @@ fn delete_profile(p: &MeshProfile) -> Action {
             "Delete profile {} on {}? Cookies and logins are wiped.",
             p.profile.name, p.node_name
         ),
-        Action::Api(Call::new(
-            format!("Deleting {}", p.profile.name),
-            Method::DELETE,
-            &p.node_name,
-            format!("{}{force}", profile_base(p)),
-        )),
+        Action::Api(
+            Call::new(
+                format!("Deleting {}", p.profile.name),
+                Method::DELETE,
+                &p.node_name,
+                format!("{}{force}", profile_base(p)),
+            )
+            .long(),
+        ),
     )
 }
 
@@ -3145,12 +3160,15 @@ fn delete_recording(r: &MeshRecording) -> Action {
 }
 
 fn vacuum(node: &str) -> Action {
-    Action::Api(Call::new(
-        format!("Applying the retention limits on {node}"),
-        Method::POST,
-        node,
-        "/recordings/vacuum",
-    ))
+    Action::Api(
+        Call::new(
+            format!("Applying the retention limits on {node}"),
+            Method::POST,
+            node,
+            "/recordings/vacuum",
+        )
+        .long(),
+    )
 }
 
 fn add_peer() -> Action {
