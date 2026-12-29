@@ -4503,17 +4503,19 @@ fn censor_plan(a: &CensorArgs, ids: &[u64]) -> Value {
 
 /// Tags every element that has text of its own, or a value, with a number and
 /// returns the texts, so that the secrets can be looked for here and not in
-/// a script (which Playwright MCP echoes).
-const TEXTS_JS: &str = "async (page) => { const out = []; let next = 0; \
-for (const f of page.frames()) { if (f.isDetached() || out.length > 20000) continue; \
-const rows = await f.evaluate((start) => { const rows = []; let id = start; \
+/// a script (which Playwright MCP echoes). Every text whole: a page with too much
+/// of it throws, as a secret in what is left out would be in the screenshot.
+const TEXTS_JS: &str = "async (page) => { const out = []; let next = 0, room = 20000000; \
+for (const f of page.frames()) { if (f.isDetached()) continue; \
+const [rows, left] = await f.evaluate(([start, room]) => { const rows = []; let id = start; \
 document.querySelectorAll('*').forEach((el) => { \
 if (el.tagName === 'SCRIPT' || el.tagName === 'STYLE') return; \
 let t = ''; for (const c of el.childNodes) if (c.nodeType === 3) t += c.nodeValue; \
 if (typeof el.value === 'string' && el.value) t += ' ' + el.value; \
 t = t.trim(); if (t.length < 4) return; \
-el.setAttribute('data-bd-i', String(id)); rows.push([id, t.slice(0, 2000)]); id++; }); \
-return rows; }, next); \
+room -= t.length + 20; if (room < 0) throw new Error('the page has too much text to look for secrets in'); \
+el.setAttribute('data-bd-i', String(id)); rows.push([id, t]); id++; }); \
+return [rows, room]; }, [next, room]); room = left; \
 for (const r of rows) out.push(r); if (rows.length) next = rows[rows.length - 1][0] + 1; } \
 return 'BDTXT:' + JSON.stringify(out) + ':BDEND'; }";
 
