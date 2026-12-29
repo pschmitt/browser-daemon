@@ -152,9 +152,7 @@ fn ui_path_allowed(method: &axum::http::Method, path: &str, session: Uuid) -> bo
     ) {
         return false;
     }
-    if path
-        .split('/')
-        .any(|s| s == ".." || s == "." || s.contains(['\\', '\0']))
+    if !path.split('/').all(crate::peers::plain_segment)
         || crate::auth::secret_only(method, &format!("/{path}"))
     {
         return false;
@@ -193,11 +191,9 @@ pub(crate) async fn ui_proxy(
     if !ui_path_allowed(&method, &path, lease.session.unwrap_or_default()) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let mut url = format!("{}/{}", lease.url.trim_end_matches('/'), path);
-    if let Some(query) = query {
-        url.push('?');
-        url.push_str(&query);
-    }
+    let Some(url) = crate::peers::url_below(&lease.url, &path, query.as_deref()) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
     let mut req = state
         .lease_request(id, state.peer_client.request(method, url))
         .timeout(Duration::from_secs(120));
@@ -248,7 +244,6 @@ pub(crate) async fn ui_ws(
     if !(path.starts_with("devtools/page/")
         || matches!(path.as_str(), "firefox" | "video" | "audio" | "viewers"))
         || path.contains("..")
-        || path.contains('\\')
     {
         return StatusCode::NOT_FOUND.into_response();
     }
@@ -256,13 +251,11 @@ pub(crate) async fn ui_ws(
         .url
         .replacen("http://", "ws://", 1)
         .replacen("https://", "wss://", 1);
-    let mut url = format!("{}/{}", base.trim_end_matches('/'), path);
-    if let Some(query) = query {
-        url.push('?');
-        url.push_str(&query);
-    }
+    let Some(url) = crate::peers::url_below(&base, &path, query.as_deref()) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-    let Ok(mut request) = url.into_client_request() else {
+    let Ok(mut request) = url.as_str().into_client_request() else {
         return StatusCode::BAD_GATEWAY.into_response();
     };
     if let Some(secret) = &state.lease_secret(id) {
@@ -1025,5 +1018,21 @@ mod ui_tests {
             "json/../api/peers",
             id
         ));
+        // As decoded once: a second decoding or a URL parser must not find a way up.
+        for up in ["..", ".\t.", ".\n.", "\t.."] {
+            assert!(!ui_path_allowed(
+                &axum::http::Method::POST,
+                &format!("json/close/{up}/{up}/api/run"),
+                id
+            ));
+        }
+        let path = "json/close/%2e%2e/%2e%2e/api/run";
+        for base in ["http://10.0.0.1:9222", "ws://10.0.0.1:9222/"] {
+            let url = crate::peers::url_below(base, path, Some("a=b")).unwrap();
+            assert_eq!(url.path(), "/json/close/%252e%252e/%252e%252e/api/run");
+            assert_eq!(url.query(), Some("a=b"));
+        }
+        let url = crate::peers::url_below("http://n", "json/close/a?b#c", None).unwrap();
+        assert_eq!((url.path(), url.query()), ("/json/close/a%3Fb%23c", None));
     }
 }

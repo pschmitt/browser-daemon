@@ -36,6 +36,13 @@
 * Passkey requests that ran out of time are no longer sent to a returning secret
   agent.
 
+### Security
+
+* A viewer sign-in could reach every route of an ephemeral node through its live
+  view, `/api/run` included, with an encoded `..` in the path.
+* `browser_export_auth` and `browser_fetch` sent the cluster secret to an ephemeral
+  node, which has a credential of its own (and refused the call).
+
 ### Changed
 
 * Cloning a profile that is in use is refused; stop its session first.

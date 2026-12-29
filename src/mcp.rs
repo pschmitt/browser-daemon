@@ -1767,7 +1767,8 @@ impl State {
             }
         }
         let body = json!({ "urls": urls, "storage": storage });
-        let req = match (args["browser"].as_str(), args["tab"].as_u64()) {
+        // An ephemeral node has a credential of its own and never gets the cluster's.
+        let (req, secret) = match (args["browser"].as_str(), args["tab"].as_u64()) {
             (Some(browser), Some(tab)) => {
                 let browser =
                     uuid::Uuid::parse_str(browser).map_err(|_| "Expected a browser UUID")?;
@@ -1784,32 +1785,36 @@ impl State {
                     }
                     None => "/api".to_string(),
                 };
-                self.http
+                let req = self
+                    .http
                     .post(format!(
                         "{}{prefix}/extension/nodes/{browser}/tabs/{tab}/auth",
                         self.base
                     ))
-                    .json(&body)
+                    .json(&body);
+                (req, self.secret.clone())
             }
             (None, None) => {
                 let (child, page_id, _, _) = self.current_page().await?;
                 let session = self.page_session(&child.target.url, &page_id).await;
                 let mut body = body;
                 body["session_id"] = json!(session);
-                self.http
+                let req = self
+                    .http
                     .post(format!(
                         "{}/api/pages/{}/auth",
                         child.target.url.trim_end_matches('/'),
                         url_component(&page_id)
                     ))
-                    .json(&body)
+                    .json(&body);
+                (req, self.secret_for(&child.target.url))
             }
             _ => {
                 return Err("Name both `browser` and `tab` for a shared browser, or neither".into())
             }
         };
-        let req = match self.secret {
-            Some(ref s) => req.header("X-Browser-Cluster-Secret", s),
+        let req = match secret {
+            Some(s) => req.header("X-Browser-Cluster-Secret", s),
             None => req,
         };
         let res = req

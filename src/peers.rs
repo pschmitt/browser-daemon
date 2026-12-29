@@ -163,16 +163,37 @@ pub(crate) struct PeerTarget {
     pub(crate) wait: PeerWait,
 }
 
+/// Whether a decoded path segment may be passed on in another node's URL. URL
+/// parsers drop tabs and line breaks, so `.<tab>.` would become `..`.
+pub(crate) fn plain_segment(segment: &str) -> bool {
+    segment != "."
+        && segment != ".."
+        && !segment.contains('\\')
+        && !segment.contains(|c: char| c.is_control())
+}
+
+/// `base` with the decoded `path` below it. Every segment is encoded again, so what
+/// the other node decodes is what was checked here (`%2e%2e` stays that text).
+pub(crate) fn url_below(base: &str, path: &str, query: Option<&str>) -> Option<url::Url> {
+    if !path.split('/').all(plain_segment) {
+        return None;
+    }
+    let mut url = url::Url::parse(base).ok()?;
+    url.path_segments_mut()
+        .ok()?
+        .pop_if_empty()
+        .extend(path.split('/'));
+    url.set_query(query.filter(|q| !q.is_empty()));
+    Some(url)
+}
+
 /// What `/api/peers/{peer}/{rest}` may reach on a peer: the management routes the
 /// dashboard, CLI and TUI use on remote nodes, and the DevTools tab routes. Anything
 /// else (the peer's own peers included, which would loop) is not forwarded.
 pub(crate) fn peer_target(method: &axum::http::Method, rest: &str) -> Option<PeerTarget> {
     use PeerWait::{Long, Short};
     let segments: Vec<&str> = rest.split('/').collect();
-    if segments
-        .iter()
-        .any(|s| s.is_empty() || *s == "." || *s == ".." || s.contains(['\\', '\0']))
-    {
+    if segments.iter().any(|s| s.is_empty() || !plain_segment(s)) {
         return None;
     }
     let (devtools, wait) = match (method.as_str(), segments.as_slice()) {
@@ -576,6 +597,11 @@ mod tests {
         assert!(target(Method::POST, "sessions/abc/agent-passkey").is_some());
         assert!(target(Method::POST, "sessions/abc/login").is_some());
         assert!(target(Method::GET, "sessions/abc/agent-passkey").is_none());
+        // Neither the peer nor a URL parser may find a way up in it.
+        for up in ["..", ".\t.", ".\r\n."] {
+            let rest = format!("ephemeral/abc/proxy/{up}/{up}/{up}/run");
+            assert!(target(Method::POST, &rest).is_none(), "{rest:?}");
+        }
         let t = target(Method::GET, "profiles/Work").unwrap();
         assert_eq!(t.segments, ["profiles", "Work"]);
         assert!(!t.devtools);
