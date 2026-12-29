@@ -501,8 +501,8 @@ pub(crate) async fn api_delete_replica(
 
 /// Make the replica the profile sessions of this node use.
 pub(crate) async fn promote(state: &AppState, id: Uuid) -> Result<Profile, ApiError> {
-    let _guard = state.profiles_lock.lock().await;
     let _lock = state.profile_locks.lock(id).await;
+    let _guard = state.profiles_lock.lock().await;
     refuse_if_owner(state, id).await?;
     let from = replica_dir(&state.config.profiles_dir, id);
     let Some(mut meta) = profiles::read_meta(&from).await else {

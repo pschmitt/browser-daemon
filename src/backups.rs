@@ -207,8 +207,14 @@ pub async fn remove_all(profiles_dir: &Path, profile_id: Uuid) {
 }
 
 /// Replace the profile's data with a backup, keeping its id and metadata.
-/// The old data goes away only once the backup is fully extracted.
-pub async fn restore(profiles_dir: &Path, profile: &Profile, id: &str) -> Result<(), String> {
+/// The old data goes away only once the backup is fully extracted. The caller holds
+/// the profile's lock; `profiles_lock` is taken here, for the swap alone.
+pub async fn restore(
+    profiles_dir: &Path,
+    profile: &Profile,
+    id: &str,
+    profiles_lock: &tokio::sync::Mutex<()>,
+) -> Result<(), String> {
     if !valid_id(id) {
         return Err("invalid backup id".into());
     }
@@ -238,7 +244,12 @@ pub async fn restore(profiles_dir: &Path, profile: &Profile, id: &str) -> Result
     if let Err(e) = fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o700)).await {
         return fail(format!("failed to protect the restored data: {e}"), staging).await;
     }
-    if let Err(e) = profiles::write_meta(&staging, &profile.meta).await {
+    let guard = profiles_lock.lock().await;
+    // As it is now: the profile may have been renamed during the extraction.
+    let meta = profiles::read_meta(&profile.dir)
+        .await
+        .unwrap_or_else(|| profile.meta.clone());
+    if let Err(e) = profiles::write_meta(&staging, &meta).await {
         return fail(format!("failed to write profile metadata: {e}"), staging).await;
     }
     let old = profiles_dir.join(format!(".old-{}", Uuid::new_v4()));
@@ -249,6 +260,7 @@ pub async fn restore(profiles_dir: &Path, profile: &Profile, id: &str) -> Result
         let _ = fs::rename(&old, &profile.dir).await;
         return fail(format!("failed to put the backup in place: {e}"), staging).await;
     }
+    drop(guard);
     let _ = fs::remove_dir_all(&old).await;
     Ok(())
 }
@@ -305,6 +317,38 @@ mod tests {
         assert_eq!(b.label, None);
         assert!(parse("x.tar.gz", 1).is_none());
         assert!(parse("1-../x.tar.gz", 1).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_rename_during_a_restore_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("profiles");
+        let mut profile = profiles::create(&dir, "old", Default::default())
+            .await
+            .unwrap();
+        std::fs::write(profile.dir.join("data"), b"before").unwrap();
+        let backup = create(&dir, &profile, None).await.unwrap();
+        std::fs::write(profile.dir.join("data"), b"after").unwrap();
+
+        let lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+        let guard = lock.lock().await;
+        let restore = {
+            let (dir, profile, lock) = (dir.clone(), profile.clone(), lock.clone());
+            tokio::spawn(async move { restore(&dir, &profile, &backup.id, &lock).await })
+        };
+        // Somebody holds the lock to rename it: the restore waits with the swap.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!restore.is_finished());
+        assert_eq!(std::fs::read(profile.dir.join("data")).unwrap(), b"after");
+        profile.meta.name = "new".into();
+        profiles::write_meta(&profile.dir, &profile.meta)
+            .await
+            .unwrap();
+        drop(guard);
+        restore.await.unwrap().unwrap();
+        assert_eq!(std::fs::read(profile.dir.join("data")).unwrap(), b"before");
+        let meta = profiles::read_meta(&profile.dir).await.unwrap();
+        assert_eq!((meta.id, meta.name.as_str()), (profile.meta.id, "new"));
     }
 
     #[tokio::test]

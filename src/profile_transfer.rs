@@ -243,11 +243,19 @@ pub(crate) async fn api_import_profile(
         Some(meta) => (name, meta.engine),
         None => profiles::legacy_identity(&name),
     };
-    let _guard = state.profiles_lock.lock().await;
-    let existing = exists(&name).await;
-    let _existing_lock = match existing {
-        Some(ref e) => Some(state.profile_locks.lock(e.meta.id).await),
-        None => None,
+    // The lock of the profile in the way first (it can take a while), then the name
+    // is looked up again: another profile may have it by now.
+    let (_existing_lock, _guard, existing) = loop {
+        let found = exists(&name).await.map(|p| p.meta.id);
+        let lock = match found {
+            Some(id) => Some(state.profile_locks.lock(id).await),
+            None => None,
+        };
+        let guard = state.profiles_lock.lock().await;
+        let existing = exists(&name).await;
+        if existing.as_ref().map(|p| p.meta.id) == found {
+            break (lock, guard, existing);
+        }
     };
     if let Some(ref existing) = existing {
         if !overwrite {

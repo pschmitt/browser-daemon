@@ -260,7 +260,9 @@ pub struct AppState {
     pub adblock_default: bool,
     /// Human-like input for `/chromium` clients that do not say (--human-input-default).
     pub human_input_default: bool,
-    /// Serializes profile creation and renames so names stay unique.
+    /// Serializes profile creation and renames so names stay unique. Every launch on a
+    /// profile takes it: hold it briefly, and take a profile's own lock
+    /// (`profile_locks`) before it, never while holding it.
     pub profiles_lock: Arc<Mutex<()>>,
     /// First-seen order of tabs: Chromium lists them most recently used first,
     /// which reshuffles the tab bar whenever another tab is brought to the front.

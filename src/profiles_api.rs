@@ -407,30 +407,73 @@ pub(crate) async fn ensure_name_free(
     Ok(())
 }
 
-/// Copy a profile's data into a new id directory under a new name.
-pub(crate) async fn copy_profile(
-    state: &AppState,
-    source: &Profile,
-    name: &str,
-) -> Result<Profile, ApiError> {
-    let dir = state.config.profiles_dir.join(Uuid::new_v4().to_string());
-    if let Err(e) = copy_dir_all(source.dir.clone(), dir.clone()).await {
-        error!(from = %source.meta.name, to = %name, error = %e, "Failed to copy profile directory");
-        let _ = fs::remove_dir_all(&dir).await;
-        return Err(api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Failed to copy profile directory",
-        ));
+/// A finished copy of a profile in a hidden directory, not a profile yet.
+struct ProfileCopy {
+    staging: StagingDir,
+    meta: profiles::ProfileMeta,
+}
+
+impl ProfileCopy {
+    /// Copy a profile's data under a new id and name. Can take minutes: the caller
+    /// holds the source's lock, never `profiles_lock`.
+    async fn new(profiles_dir: &Path, source: &Profile, name: &str) -> Result<Self, ApiError> {
+        let staging =
+            StagingDir::new(profiles_dir.join(format!("{IMPORT_PREFIX}{}", Uuid::new_v4())));
+        copy_dir_all(source.dir.clone(), staging.path().to_path_buf())
+            .await
+            .map_err(|e| {
+                error!(from = %source.meta.name, to = %name, error = %e, "Failed to copy profile directory");
+                api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Failed to copy profile directory",
+                )
+            })?;
+        let copy = profiles::adopt(staging.path().to_path_buf(), name, source.meta.engine)
+            .await
+            .map_err(|e| {
+                error!(profile = %name, error = %e, "Failed to write profile metadata");
+                api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Failed to write profile metadata",
+                )
+            })?;
+        Ok(Self {
+            staging,
+            meta: copy.meta,
+        })
     }
-    profiles::adopt(dir, name, source.meta.engine)
-        .await
-        .map_err(|e| {
-            error!(profile = %name, error = %e, "Failed to write profile metadata");
+
+    /// Make it a profile. The caller holds `profiles_lock` and has checked the name.
+    async fn place(mut self, profiles_dir: &Path) -> Result<Profile, ApiError> {
+        let dir = profiles_dir.join(self.meta.id.to_string());
+        fs::rename(self.staging.path(), &dir).await.map_err(|e| {
+            error!(profile = %self.meta.name, error = %e, "Failed to move the copied profile into place");
             api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "Failed to write profile metadata",
+                "Failed to create profile directory",
             )
+        })?;
+        self.staging.disarm();
+        Ok(Profile {
+            meta: self.meta,
+            dir,
         })
+    }
+}
+
+/// Copy the profile named by `key`, which no browser may use: its databases would
+/// be copied halfway through a write.
+async fn copy_idle_profile(
+    state: &AppState,
+    key: &str,
+    name: &str,
+) -> Result<ProfileCopy, ApiError> {
+    let id = lookup_profile(state, key).await?.meta.id;
+    let _lock = state.profile_locks.lock(id).await;
+    // Again: it may have gone while the lock was waited for.
+    let source = lookup_profile(state, &id.to_string()).await?;
+    ensure_profile_idle(state, &source, "clone").await?;
+    ProfileCopy::new(&state.config.profiles_dir, &source, name).await
 }
 
 pub(crate) async fn get_local_profiles(state: &AppState) -> Vec<ProfileInfo> {
@@ -452,20 +495,31 @@ pub(crate) async fn api_create_profile(
     Json(req): Json<CreateProfileRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     state.check_auth(&headers)?;
+    detached(create_profile(state, req)).await
+}
+
+async fn create_profile(
+    state: AppState,
+    req: CreateProfileRequest,
+) -> Result<(StatusCode, Json<ProfileInfo>), ApiError> {
     let name = new_profile_name(&req.name)?;
     let proxy = req
         .proxy
         .as_deref()
         .map(|k| state.check_proxy(k))
         .transpose()?;
+    let copy = match req.clone_from.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(source) => {
+            ensure_name_free(&state, &name, None).await?;
+            Some(copy_idle_profile(&state, source, &name).await?)
+        }
+        None => None,
+    };
     let _guard = state.profiles_lock.lock().await;
     ensure_name_free(&state, &name, None).await?;
 
-    let mut profile = match req.clone_from.as_deref().filter(|s| !s.trim().is_empty()) {
-        Some(source) => {
-            let source = lookup_profile(&state, source).await?;
-            copy_profile(&state, &source, &name).await?
-        }
+    let mut profile = match copy {
+        Some(copy) => copy.place(&state.config.profiles_dir).await?,
         None => profiles::create(&state.config.profiles_dir, &name, req.engine)
             .await
             .map_err(|e| {
@@ -799,11 +853,22 @@ pub(crate) async fn api_clone_profile(
 ) -> Result<impl IntoResponse, ApiError> {
     state.check_auth(&headers)?;
     let name = new_profile_name(&req.target_name)?;
-    let _guard = state.profiles_lock.lock().await;
-    let source = lookup_profile(&state, &key).await?;
+    detached(clone_profile(state, key, name)).await
+}
+
+async fn clone_profile(
+    state: AppState,
+    key: String,
+    name: String,
+) -> Result<(StatusCode, Json<ProfileInfo>), ApiError> {
     ensure_name_free(&state, &name, None).await?;
-    let profile = copy_profile(&state, &source, &name).await?;
-    info!(from = %source.meta.name, to = %name, "Profile cloned");
+    let copy = copy_idle_profile(&state, &key, &name).await?;
+    let profile = {
+        let _guard = state.profiles_lock.lock().await;
+        ensure_name_free(&state, &name, None).await?;
+        copy.place(&state.config.profiles_dir).await?
+    };
+    info!(from = %key, to = %name, "Profile cloned");
     Ok((
         StatusCode::CREATED,
         Json(profile_info(&state, &profile).await),
@@ -954,10 +1019,19 @@ pub(crate) async fn api_create_backup(
     body: Option<Json<CreateBackupRequest>>,
 ) -> Result<impl IntoResponse, ApiError> {
     state.check_auth(&headers)?;
+    let label = body.and_then(|Json(b)| b.label);
+    detached(create_backup(state, key, label)).await
+}
+
+async fn create_backup(
+    state: AppState,
+    key: String,
+    label: Option<String>,
+) -> Result<(StatusCode, Json<backups::BackupInfo>), ApiError> {
+    let id = lookup_profile(&state, &key).await?.meta.id;
     // A session must not start on the profile while it is archived.
-    let _guard = state.profiles_lock.lock().await;
-    let profile = lookup_profile(&state, &key).await?;
-    let _lock = state.profile_locks.lock(profile.meta.id).await;
+    let _lock = state.profile_locks.lock(id).await;
+    let profile = lookup_profile(&state, &id.to_string()).await?;
     if let Some(used) = profile_use(&state, profile.meta.id).await {
         return Err(api_error(
             StatusCode::CONFLICT,
@@ -970,7 +1044,6 @@ pub(crate) async fn api_create_backup(
             },
         ));
     }
-    let label = body.and_then(|Json(b)| b.label);
     let info = backups::create(&state.config.profiles_dir, &profile, label.as_deref())
         .await
         .map_err(|e| {
@@ -1003,16 +1076,31 @@ pub(crate) async fn api_restore_backup(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     state.check_auth(&headers)?;
-    let _guard = state.profiles_lock.lock().await;
-    let profile = lookup_profile(&state, &key).await?;
+    detached(restore_backup(
+        state,
+        key,
+        backup,
+        params.force.unwrap_or(false),
+    ))
+    .await
+}
+
+async fn restore_backup(
+    state: AppState,
+    key: String,
+    backup: String,
+    force: bool,
+) -> Result<Json<ProfileInfo>, ApiError> {
+    let id = lookup_profile(&state, &key).await?.meta.id;
     let dir = &state.config.profiles_dir;
-    if backups::get(dir, profile.meta.id, &backup).await.is_none() {
+    if backups::get(dir, id, &backup).await.is_none() {
         return Err(api_error(StatusCode::NOT_FOUND, "Backup not found"));
     }
-    let _lock = state.profile_locks.lock(profile.meta.id).await;
-    release_profile(&state, &profile, params.force.unwrap_or(false), "restore").await?;
+    let _lock = state.profile_locks.lock(id).await;
+    let profile = lookup_profile(&state, &id.to_string()).await?;
+    release_profile(&state, &profile, force, "restore").await?;
     auto_backup(&state, &profile, "pre-restore").await?;
-    backups::restore(dir, &profile, &backup)
+    backups::restore(dir, &profile, &backup, &state.profiles_lock)
         .await
         .map_err(|e| {
             error!(profile = %profile.meta.name, backup = %backup, error = %e, "Restore failed");
@@ -1020,6 +1108,8 @@ pub(crate) async fn api_restore_backup(
         })?;
     state.dir_sizes.forget(&profile.dir);
     info!(profile = %profile.meta.name, backup = %backup, "Profile restored from backup");
+    // As it is now: it may have been renamed meanwhile.
+    let profile = lookup_profile(&state, &id.to_string()).await?;
     Ok(Json(profile_info(&state, &profile).await))
 }
 
@@ -1093,6 +1183,46 @@ pub(crate) async fn ensure_profile_idle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_copy_is_no_profile_until_it_is_placed() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let mut source = profiles::create(dir, "work", BrowserEngine::Firefox)
+            .await
+            .unwrap();
+        source.meta.labels = vec!["ha".into()];
+        profiles::write_meta(&source.dir, &source.meta)
+            .await
+            .unwrap();
+        std::fs::write(source.dir.join("cookies.sqlite"), b"data").unwrap();
+
+        let copy = ProfileCopy::new(dir, &source, "copy").await.unwrap();
+        // Hidden while it is made: the source stays the only one with its id.
+        assert_eq!(profiles::list(dir).await.len(), 1);
+        let placed = copy.place(dir).await.unwrap();
+        assert_ne!(placed.meta.id, source.meta.id);
+        let found = profiles::find(dir, "copy").await.unwrap();
+        assert_eq!(found.meta.id, placed.meta.id);
+        assert_eq!(found.dir, dir.join(placed.meta.id.to_string()));
+        assert_eq!(found.meta.engine, BrowserEngine::Firefox);
+        assert_eq!(found.meta.labels, source.meta.labels);
+        assert!(found.dir.join("cookies.sqlite").exists());
+
+        // One that is given up (its name was taken meanwhile) leaves nothing behind.
+        let copy = ProfileCopy::new(dir, &source, "copy").await.unwrap();
+        let staging = copy.staging.path().to_path_buf();
+        assert!(staging.exists());
+        drop(copy);
+        for _ in 0..50 {
+            if !staging.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!staging.exists());
+        assert_eq!(profiles::list(dir).await.len(), 2);
+    }
 
     #[test]
     fn labels_come_as_a_list_or_as_words() {
