@@ -9,6 +9,36 @@
   only that account is listed. Needs rbw 2.63; with an older one all are listed.
 * An agent's passkey sign-in with several matching passkeys says so instead of
   "RBW API refused the request (HTTP 400)".
+* A profile could be opened by a second browser while its last one was still
+  quitting. It now stays taken until that browser is gone: launches wait, a backup
+  or clone is refused meanwhile.
+* A client that timed out while a session was stopping could get the browser killed
+  before its cookies were saved, and one that disconnected during a launch could
+  leave a session without downloads, passkeys or recording.
+* Backing up, restoring or cloning a large profile no longer holds up launches of
+  other profiles.
+* "Save as profile" no longer turns vault access back on.
+* An invalid request no longer uses up an ephemeral node.
+* A hung browser or an unresponsive node no longer makes a node's sessions vanish
+  from the dashboard, and tabs, passkeys and autofill no longer wait for another
+  session's hung browser.
+* `/json/new` refuses a malformed `session_id` instead of starting a new browser.
+* Automation clients connect faster when the mesh has many nodes.
+* Home Assistant: no false session started/stopped events after a restart or when a
+  node does not answer; timeouts are reported as connection errors.
+* Live view: a slow device skips to the next keyframe instead of showing a
+  corrupted H.264 picture.
+* Recordings survive a browser that is busy for a few seconds, and one that ended no
+  longer shows as running. Recording no longer delays the live view's frames.
+* The overview no longer rereads the metadata of every recording every two seconds.
+* Firefox: a refused event subscription is reported to the client and no longer ends
+  other clients' events.
+* Passkey requests that ran out of time are no longer sent to a returning secret
+  agent.
+
+### Changed
+
+* Cloning a profile that is in use is refused; stop its session first.
 
 ## [0.24.1] - 2026-12-18
 
