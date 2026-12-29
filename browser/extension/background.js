@@ -963,14 +963,17 @@ function send(value) {
   if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(value));
 }
 
+// Only the newest run sends: an older one that finishes later holds an older list.
+let publishRun = 0;
 async function publish() {
   const currentGeneration = generation;
   if (!registration) return;
+  const run = ++publishRun;
+  const outdated = () => generation !== currentGeneration || run !== publishRun;
   await requireDaemon(registration.server);
-  if (generation !== currentGeneration) return;
+  if (outdated()) return;
   const tabs = [];
-  const faviconUpdates = [];
-  const inlineFavicons = [];
+  const icons = [];
   for (const [id, grant] of shared) {
     try {
       const tab = await api.tabs.get(id);
@@ -985,21 +988,29 @@ async function publish() {
         const rawFavicon = faviconURL(tab.favIconUrl);
         const snapshot = {id, title: (tab.title || '').slice(0, 1024), url: tab.url.slice(0, 8192), favicon: rawFavicon.startsWith('data:') ? '' : rawFavicon, control: grant.control, active: tab.active === true, index: tab.index, window_id: tab.windowId, pinned: tab.pinned === true};
         tabs.push(snapshot);
-        faviconUpdates.push(tabFavicon(tab.favIconUrl).then(favicon => {
-          if (favicon.startsWith('data:')) inlineFavicons.push({id, favicon});
-        }));
+        if (rawFavicon) icons.push({id, grant, known: knownFavicon(tab.favIconUrl), source: tab.favIconUrl});
       }
     } catch { shared.delete(id); await detach(id); }
   }
-  await Promise.all(faviconUpdates);
-  if (generation !== currentGeneration) return;
+  if (outdated()) return;
   await syncNativeGrants();
-  if (generation !== currentGeneration) return;
+  if (outdated()) return;
   published = tabs;
   for (const tab of mediaAudio.keys()) if (!tabs.some(t => t.id === tab)) stopTabAudio(tab);
   for (const tab of fileTabs.keys()) if (!tabs.some(t => t.id === tab && t.control)) stopFileTab(tab);
   send({type: 'tabs', tabs, native_control: nativeReady, can_open: canOpen(), follow: sharing.follow, audio: sharing.audio, files: sharing.files, public_grant: sharing.public ? publicGrant : null});
-  for (let i = 0; i < inlineFavicons.length; i += 4) send({type: 'favicons', favicons: inlineFavicons.slice(i, i + 4)});
+  const sendIcons = list => {
+    const favicons = list.filter(({id, grant, favicon}) => favicon.startsWith('data:') && shared.get(id) === grant).map(({id, favicon}) => ({id, favicon}));
+    for (let i = 0; i < favicons.length; i += 4) send({type: 'favicons', favicons: favicons.slice(i, i + 4)});
+  };
+  // The list replaced the icons too: the ones at hand go right behind it, and the
+  // rest when their sites have answered.
+  sendIcons(icons.filter(icon => icon.known).map(icon => ({...icon, favicon: icon.known})));
+  const missing = icons.filter(icon => !icon.known);
+  if (missing.length) {
+    void Promise.all(missing.map(async icon => ({...icon, favicon: await tabFavicon(icon.source)})))
+      .then(list => { if (!outdated()) sendIcons(list); }).catch(() => {});
+  }
   await badge();
 }
 
@@ -3084,7 +3095,7 @@ api.runtime.onMessage.addListener((message, sender, respond) => {
     value => respond(value), error => respond({error: error.message}));
   return true;
 });
-api.tabs.onRemoved.addListener(id => { cancelTabCommands(id); releaseAgentTab(id); tabBadges.delete(id); tabProxies.delete(id); iconTabs.delete(id); protectedNavigations.delete(id); shared.delete(id); hooked.delete(id); void detach(id); publishSafely(); });
+api.tabs.onRemoved.addListener(id => { cancelTabCommands(id); releaseAgentTab(id); tabBadges.delete(id); tabProxies.delete(id); iconTabs.delete(id); protectedNavigations.delete(id); shared.delete(id); hooked.delete(id); void detach(id); publishSoon(); });
 let publishTimer = null;
 function publishSoon() { clearTimeout(publishTimer); publishTimer = setTimeout(publishSafely, 150); }
 // Stop interception and other debugger overrides before a protected document

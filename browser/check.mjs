@@ -1531,6 +1531,50 @@ const pageCode = (file, from, to) => {
 const cdpCalls = (h, method) => h.calls.filter(c => c[0] === 'cdp' && c[2] === method);
 const relayed = (s, id) => s.sent.find(m => m.type === 'cdp_result' && m.id === id);
 
+test('a tab list does not wait for icons, and an older run never sends after a newer one', async () => {
+  const h = harness(); const s = await h.pair();
+  const icons = new Map(), png = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  h.context.AbortController = AbortController;
+  h.context.fetch = url => new Promise(resolve => icons.set(url, () => resolve(new Response(png))));
+  h.tabs.get(1).favIconUrl = 'https://one.example/icon.png';
+  await h.message({type: 'share', tabs: [1], control: false});
+  const lists = () => s.sent.filter(m => m.type === 'tabs');
+  assert.equal(lists().at(-1).tabs[0].title, 'Shared');
+  assert.ok(!s.sent.some(m => m.type === 'favicons'));
+  icons.get('https://one.example/icon.png')();
+  for (let i = 0; i < 5; i++) await h.flush();
+  assert.equal(s.sent.at(-1).type, 'favicons');
+  assert.equal(s.sent.at(-1).favicons[0].id, 1);
+  // Known by now: it follows the next list at once.
+  await h.context.publish();
+  assert.deepEqual(s.sent.slice(-2).map(m => m.type), ['tabs', 'favicons']);
+  // The older run is still reading its tab when the newer one has sent its list.
+  const get = h.api.tabs.get, before = lists().length;
+  let release;
+  h.api.tabs.get = id => new Promise(resolve => { release = () => resolve({...h.tabs.get(id), title: 'Old'}); });
+  const older = h.context.publish(); await h.flush();
+  h.api.tabs.get = async id => ({...await get(id), title: 'New'});
+  await h.context.publish();
+  release(); await older;
+  assert.deepEqual(lists().slice(before).map(m => m.tabs[0].title), ['New']);
+});
+
+test('closing many tabs publishes once', async () => {
+  const h = harness(); const s = await h.pair();
+  await h.message({type: 'share', tabs: [1, 4], control: false});
+  const timers = [];
+  h.context.setTimeout = fn => timers.push(fn);
+  h.context.clearTimeout = id => { if (id) timers[id - 1] = null; };
+  const before = s.sent.filter(m => m.type === 'tabs').length;
+  for (const id of [1, 4]) { h.tabs.delete(id); h.listeners.removed(id); }
+  await h.flush();
+  assert.equal(s.sent.filter(m => m.type === 'tabs').length, before);
+  for (const fn of timers) fn?.();
+  await h.flush();
+  const lists = s.sent.filter(m => m.type === 'tabs').slice(before);
+  assert.deepEqual(lists.map(m => m.tabs.length), [0]);
+});
+
 test('viewers of a tab share its screencast: it ends with the last of them', async () => {
   const h = harness(); const s = await h.pair();
   await h.message({type: 'share', tabs: [1], control: false});

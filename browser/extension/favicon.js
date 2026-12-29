@@ -24,6 +24,14 @@ function faviconDataURL(bytes) {
   return `data:${mime};base64,${btoa(binary)}`;
 }
 
+// The icon as far as it is known without asking its site ('' when it is not).
+function knownFavicon(value) {
+  const url = faviconURL(value);
+  if (url.startsWith('data:')) return url;
+  const cached = faviconCache.get(url);
+  return typeof cached === 'string' ? cached : '';
+}
+
 async function tabFavicon(value) {
   const url = faviconURL(value);
   if (!url) return '';
