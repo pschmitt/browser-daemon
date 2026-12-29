@@ -6325,7 +6325,13 @@ function downloadLink(a, d) {
     const preparing = downloads.blobs.has(d.id);
     a.textContent = preparing ? "Preparing…" : "Save"; a.removeAttribute("download");
     a.removeAttribute("aria-disabled");
-    a.onclick = e => { e.preventDefault(); saveDownload(d); };
+    a.onclick = async e => {
+      e.preventDefault();
+      if (downloads.blobs.get(d.id)?.saving) return;
+      a.textContent = "Preparing…";
+      if (!(await saveDownload(d))) a.textContent = "Save";
+      else if (downloads.shown === d.id) $("dlTray").hidden = true;
+    };
   } else {
     a.textContent = "Save"; a.download = d.name; a.removeAttribute("aria-disabled"); a.onclick = null;
   }
@@ -6370,7 +6376,9 @@ function downloadEvent(d) {
   if (d.removed) { const item = downloads.blobs.get(d.id); if (item?.url) { URL.revokeObjectURL(item.url); prefetchedFiles.delete(item.url); } downloads.blobs.delete(d.id); downloads.list.delete(d.id); if (downloads.shown === d.id) $("dlTray").hidden = true; renderDownloadsMenu(); return; }
   const fresh = !downloads.list.has(d.id);
   downloads.list.set(d.id, d);
-  if (downloads.owner && d.state === "completed") sharedDownloadUrl(d).catch(() => {});
+  // Shared files are fetched for Save or a wanted download, not by every open view.
+  // Where saving needs a tap (see saveNeedsHelp), the file has to be there before it.
+  if (downloads.owner && d.state === "completed" && saveNeedsHelp(d.name)) sharedDownloadUrl(d).catch(() => {});
   if (fresh && d.state === "in_progress" && drv?.inputRecent?.(DL_WANT_WINDOW)) downloads.wanted.add(d.id);
   if (d.state === "completed" && saveNeedsHelp(d.name)) {
     // No saving without a tap here (see saveNeedsHelp): the tray's Save shares it.
@@ -6382,7 +6390,11 @@ function downloadEvent(d) {
 }
 async function saveDownload(d) {
   if (downloads.owner) {
-    try { await sharedDownloadUrl(d); } catch (error) { toast(`Could not save ${d.name}: ${error.message}`, 4000); return false; }
+    try {
+      const url = sharedDownloadUrl(d), entry = downloads.blobs.get(d.id);
+      if (entry) entry.saving = true;   // once is enough, however often Save is tapped
+      await url;
+    } catch (error) { toast(`Could not save ${d.name}: ${error.message}`, 4000); return false; }
   }
   const a = document.createElement("a");
   a.href = dlUrl(d.id);
@@ -6405,7 +6417,8 @@ function showTray(d) {
   if (d.state !== "in_progress") showTray.timer = setTimeout(() => { if (downloads.shown === d.id) $("dlTray").hidden = true; }, 20000);
 }
 $("dlTrayClose").onclick = () => { $("dlTray").hidden = true; };
-$("dlTraySave").addEventListener("click", () => setTimeout(() => { $("dlTray").hidden = true; }, 0));
+// A shared file that still has to come here keeps the tray, which shows how far it is.
+$("dlTraySave").addEventListener("click", () => { if (!$("dlTraySave").onclick) setTimeout(() => { $("dlTray").hidden = true; }, 0); });
 function renderDownloadsMenu() {
   const n = downloads.list.size;
   $("smDownloads").hidden = !n;

@@ -1677,6 +1677,25 @@ test('Chromium hooks passkeys when a view-only share gets control', async () => 
   assert.equal(hooks(), 1);
 });
 
+test('a live view fetches a shared download only when it is wanted, or needed before the tap', () => {
+  const code = pageCode('handoff.html', 'function downloadEvent(d) {', '\nasync function saveDownload(');
+  const run = ({recent, help}) => {
+    const fetched = [], saved = [];
+    const context = vm.createContext({
+      downloads: {owner: {}, list: new Map(), wanted: new Set(), blobs: new Map()}, DL_WANT_WINDOW: 1,
+      drv: {inputRecent: () => recent}, saveNeedsHelp: () => help, prefetchFile: async () => {},
+      sharedDownloadUrl: async d => { fetched.push(d.id); }, saveDownload: async d => { saved.push(d.id); return true; },
+      toast() {}, showTray() {}, renderDownloadsMenu() {},
+    });
+    vm.runInContext(code, context);
+    for (const state of ['in_progress', 'completed']) context.downloadEvent({id: 'one', name: 'a.zip', state});
+    return {fetched, saved};
+  };
+  assert.deepEqual(run({recent: false, help: false}), {fetched: [], saved: []});
+  assert.deepEqual(run({recent: true, help: false}), {fetched: [], saved: ['one']});
+  assert.deepEqual(run({recent: false, help: true}), {fetched: ['one'], saved: []});
+});
+
 test('dashboard pictures are released, and one that failed is tried again', async () => {
   let now = 1000, answer = {ok: false}, count = 0;
   const revoked = [];
