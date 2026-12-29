@@ -63,6 +63,8 @@ class BrowserDaemonClient:
 
         self._cached_token: str | None = None
         self._token_expires_at: float = 0.0
+        # The last attempt to fetch a token got no proper answer.
+        self._token_unreachable = False
         self._local_node_name: str | None = None
 
     @property
@@ -88,10 +90,12 @@ class BrowserDaemonClient:
 
         # Fetch dashboard root to acquire bd_auth cookie
         url = f"{self.base_url}/"
+        self._token_unreachable = False
         try:
             async with self.session.get(
                 url, ssl=self.verify_ssl, timeout=10, allow_redirects=True
             ) as resp:
+                self._token_unreachable = resp.status >= 500
                 # Extract bd_auth from cookies
                 cookie = resp.cookies.get("bd_auth")
                 if cookie:
@@ -110,6 +114,7 @@ class BrowserDaemonClient:
                             return self._cached_token
 
         except (aiohttp.ClientError, TimeoutError) as err:
+            self._token_unreachable = True
             _LOGGER.debug("Could not fetch auth cookie token from %s: %s", url, err)
 
         return None
@@ -194,6 +199,11 @@ class BrowserDaemonClient:
         """Fetch complete mesh overview."""
         resp = await self._async_request("GET", "/api/mesh/overview", timeout=20)
         if resp.status == 401:
+            if self._token_unreachable:
+                # Sent without a token because none could be fetched: not a refusal.
+                raise BrowserDaemonConnectionError(
+                    "Could not fetch a token from browser-daemon"
+                )
             raise BrowserDaemonAuthError(
                 "Unauthorized: Invalid cluster secret or token"
             )

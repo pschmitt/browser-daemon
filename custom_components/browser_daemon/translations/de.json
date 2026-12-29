@@ -18,6 +18,13 @@
           "cluster_secret": "Cluster-Secret",
           "verify_ssl": "SSL-Zertifikat prüfen"
         }
+      },
+      "reauth_confirm": {
+        "title": "Erneut anmelden",
+        "description": "Der browser-daemon-Knoten unter {url} hat die gespeicherten Zugangsdaten abgelehnt. Gib sein Cluster-Secret ein; die übrigen Einstellungen bleiben erhalten.",
+        "data": {
+          "cluster_secret": "Cluster-Secret"
+        }
       }
     },
     "error": {
@@ -27,6 +34,7 @@
     },
     "abort": {
       "already_configured": "Dieser Browser-Daemon-Knoten ist bereits konfiguriert.",
+      "reauth_successful": "Das Cluster-Secret wurde aktualisiert.",
       "reconfigure_successful": "Die Verbindung wurde aktualisiert."
     }
   },

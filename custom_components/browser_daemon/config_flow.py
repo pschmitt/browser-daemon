@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from typing import Any
 
 import voluptuous as vol
@@ -89,6 +90,52 @@ class BrowserDaemonConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             errors=errors,
         )
 
+    async def _async_check(self, data: dict[str, Any]) -> dict[str, str]:
+        """Try a connection; the form's errors, none when it works."""
+        client = BrowserDaemonClient(
+            session=async_get_clientsession(self.hass),
+            base_url=data[CONF_URL],
+            cluster_secret=data.get(CONF_CLUSTER_SECRET),
+            verify_ssl=data.get(CONF_VERIFY_SSL, True),
+        )
+        try:
+            await client.async_get_overview()
+        except BrowserDaemonAuthError:
+            return {"base": "invalid_auth"}
+        except BrowserDaemonConnectionError:
+            return {"base": "cannot_connect"}
+        except Exception:
+            _LOGGER.exception("Unexpected error connecting to browser-daemon")
+            return {"base": "unknown"}
+        return {}
+
+    async def async_step_reauth(self, entry_data: Mapping[str, Any]) -> FlowResult:
+        """The daemon refused the saved credentials."""
+        return await self.async_step_reauth_confirm()
+
+    async def async_step_reauth_confirm(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Ask for the cluster secret; everything else of the entry stays."""
+        entry = self._get_reauth_entry()
+        errors: dict[str, str] = {}
+
+        if user_input is not None:
+            data = {
+                **entry.data,
+                CONF_CLUSTER_SECRET: user_input[CONF_CLUSTER_SECRET].strip(),
+            }
+            errors = await self._async_check(data)
+            if not errors:
+                return self.async_update_reload_and_abort(entry, data=data)
+
+        return self.async_show_form(
+            step_id="reauth_confirm",
+            data_schema=vol.Schema({vol.Required(CONF_CLUSTER_SECRET): str}),
+            description_placeholders={"url": entry.data[CONF_URL]},
+            errors=errors,
+        )
+
     async def async_step_reconfigure(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
@@ -105,22 +152,8 @@ class BrowserDaemonConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             if user_input.get(CONF_CLUSTER_SECRET):
                 data[CONF_CLUSTER_SECRET] = user_input[CONF_CLUSTER_SECRET].strip()
 
-            client = BrowserDaemonClient(
-                session=async_get_clientsession(self.hass),
-                base_url=data[CONF_URL],
-                cluster_secret=data.get(CONF_CLUSTER_SECRET),
-                verify_ssl=data[CONF_VERIFY_SSL],
-            )
-            try:
-                await client.async_get_overview()
-            except BrowserDaemonAuthError:
-                errors["base"] = "invalid_auth"
-            except BrowserDaemonConnectionError:
-                errors["base"] = "cannot_connect"
-            except Exception:
-                _LOGGER.exception("Unexpected error reconfiguring browser-daemon")
-                errors["base"] = "unknown"
-            else:
+            errors = await self._async_check(data)
+            if not errors:
                 return self.async_update_reload_and_abort(entry, data=data)
 
         schema = vol.Schema(

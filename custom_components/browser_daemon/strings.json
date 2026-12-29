@@ -18,6 +18,13 @@
           "cluster_secret": "Cluster Secret",
           "verify_ssl": "Verify SSL Certificate"
         }
+      },
+      "reauth_confirm": {
+        "title": "Sign in again",
+        "description": "The browser-daemon node at {url} refused the saved credentials. Enter its cluster secret; the other settings stay as they are.",
+        "data": {
+          "cluster_secret": "Cluster Secret"
+        }
       }
     },
     "error": {
@@ -27,6 +34,7 @@
     },
     "abort": {
       "already_configured": "This Browser Daemon node is already configured.",
+      "reauth_successful": "The cluster secret was updated.",
       "reconfigure_successful": "The connection was updated."
     }
   },

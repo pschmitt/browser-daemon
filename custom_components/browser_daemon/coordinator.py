@@ -9,6 +9,7 @@ from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .api import (
@@ -62,7 +63,8 @@ class BrowserDaemonCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         try:
             overview = await self.client.async_get_overview()
         except BrowserDaemonAuthError as err:
-            raise UpdateFailed(
+            # Asks the user for the cluster secret.
+            raise ConfigEntryAuthFailed(
                 f"Authentication failed with browser-daemon: {err}"
             ) from err
         except BrowserDaemonConnectionError as err:

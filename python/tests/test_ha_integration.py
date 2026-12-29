@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import json
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -43,6 +44,9 @@ def _install_home_assistant_stubs() -> None:
 
     exceptions = ModuleType("homeassistant.exceptions")
     exceptions.HomeAssistantError = type("HomeAssistantError", (Exception,), {})
+    exceptions.ConfigEntryAuthFailed = type(
+        "ConfigEntryAuthFailed", (exceptions.HomeAssistantError,), {}
+    )
     sys.modules["homeassistant.exceptions"] = exceptions
 
     helpers = ModuleType("homeassistant.helpers")
@@ -593,7 +597,27 @@ def session_events(monkeypatch):
         await coordinator._async_update_data()
         return sorted(fired)
 
+    refresh.coordinator, refresh.client = coordinator, client
     return refresh
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "raised"),
+    [
+        (api.BrowserDaemonAuthError, "ConfigEntryAuthFailed"),
+        (api.BrowserDaemonConnectionError, "UpdateFailed"),
+        (api.BrowserDaemonError, "UpdateFailed"),
+    ],
+)
+async def test_only_a_refusal_asks_for_new_credentials(session_events, error, raised):
+    async def fail() -> dict[str, Any]:
+        raise error("no")
+
+    session_events.client.async_get_overview = fail
+    with pytest.raises(Exception, match="no") as err:
+        await session_events.coordinator._async_update_data()
+    assert type(err.value).__name__ == raised
 
 
 @pytest.mark.asyncio
@@ -669,3 +693,128 @@ async def test_actions_survive_the_unload_of_the_last_entry(integration):
     assert await integration.async_unload_entry(hass, SimpleNamespace(entry_id="entry"))
     assert hass.data[integration.DOMAIN] == {}
     assert set(hass.services.registered) == registered
+
+
+class FakePage:
+    """The dashboard's page, which hands out a viewer's token."""
+
+    def __init__(self, status: int | None) -> None:
+        self.status = status
+        self.cookies: dict[str, Any] = {}
+        self.headers = SimpleNamespace(getall=lambda name, default: default)
+
+    async def __aenter__(self) -> FakePage:
+        if self.status is None:
+            raise TimeoutError
+        return self
+
+    async def __aexit__(self, *args: Any) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("page", "error"),
+    [
+        (None, api.BrowserDaemonConnectionError),
+        (502, api.BrowserDaemonConnectionError),
+        (200, api.BrowserDaemonAuthError),
+    ],
+)
+async def test_a_token_that_could_not_be_fetched_is_no_refusal(page, error):
+    http = FakeHttpSession(FakeResponse(401))
+    http.get = lambda url, **kwargs: FakePage(page)
+    client = api.BrowserDaemonClient(http, "http://daemon.test")
+    with pytest.raises(error):
+        await client.async_get_overview()
+
+
+@pytest.fixture
+def config_flow(monkeypatch):
+    """The real config flow, on the few parts of Home Assistant it uses."""
+
+    class Flow:
+        def __init_subclass__(cls, **kwargs: Any) -> None:
+            super().__init_subclass__()
+
+        def async_show_form(self, **kwargs: Any) -> dict[str, Any]:
+            return {"type": "form", **kwargs}
+
+        def async_create_entry(self, **kwargs: Any) -> dict[str, Any]:
+            return {"type": "create_entry", **kwargs}
+
+        def async_update_reload_and_abort(self, entry: Any, *, data: Any) -> dict[str, Any]:
+            entry.data = data
+            return {"type": "abort"}
+
+    class OptionsFlow(Flow):
+        def __init__(self, entry: Any) -> None:
+            self.config_entry = entry
+            self.options = dict(entry.options)
+
+    entries = sys.modules["homeassistant.config_entries"]
+    monkeypatch.setattr(entries, "ConfigFlow", Flow, raising=False)
+    monkeypatch.setattr(entries, "OptionsFlow", OptionsFlow, raising=False)
+    monkeypatch.setattr(entries, "OptionsFlowWithConfigEntry", OptionsFlow, raising=False)
+    monkeypatch.setattr(sys.modules["homeassistant"], "config_entries", entries, raising=False)
+    monkeypatch.setattr(
+        sys.modules["homeassistant.core"], "callback", lambda f: f, raising=False
+    )
+    result = ModuleType("homeassistant.data_entry_flow")
+    result.FlowResult = dict
+    monkeypatch.setitem(sys.modules, result.__name__, result)
+    session = ModuleType("homeassistant.helpers.aiohttp_client")
+    session.async_get_clientsession = lambda hass, verify_ssl=True: "session"
+    monkeypatch.setitem(sys.modules, session.__name__, session)
+    monkeypatch.setitem(sys.modules, "custom_components.browser_daemon.api", api)
+    name = "custom_components.browser_daemon.config_flow_under_test"
+    spec = importlib.util.spec_from_file_location(name, INTEGRATION / "config_flow.py")
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.asyncio
+async def test_reauth_replaces_only_the_secret(config_flow, monkeypatch):
+    before = {
+        "url": "http://daemon.test",
+        "cluster_secret": "old",
+        "verify_ssl": False,
+        "poll_interval": 60,
+    }
+    entry = SimpleNamespace(data=dict(before))
+    refusal: list[Exception] = [
+        api.BrowserDaemonAuthError("no"),
+        api.BrowserDaemonConnectionError("down"),
+    ]
+    tried: list[Any] = []
+
+    async def overview(self: Any) -> dict[str, Any]:
+        tried.append((self.base_url, self.cluster_secret, self.verify_ssl))
+        if refusal:
+            raise refusal.pop(0)
+        return {}
+
+    monkeypatch.setattr(api.BrowserDaemonClient, "async_get_overview", overview)
+    flow = config_flow.BrowserDaemonConfigFlow()
+    flow.hass = None
+    flow._get_reauth_entry = lambda: entry
+
+    form = await flow.async_step_reauth(entry.data)
+    assert (form["step_id"], form["errors"]) == ("reauth_confirm", {})
+    for error in ("invalid_auth", "cannot_connect"):
+        form = await flow.async_step_reauth_confirm({"cluster_secret": "new"})
+        assert form["errors"] == {"base": error}
+        assert entry.data == before
+    assert await flow.async_step_reauth_confirm({"cluster_secret": " new "}) == {"type": "abort"}
+    assert entry.data == {**before, "cluster_secret": "new"}
+    assert tried[-1] == ("http://daemon.test", "new", False)
+
+
+@pytest.mark.parametrize("name", ["strings.json", "translations/en.json", "translations/de.json"])
+def test_every_translation_has_the_reauth_step(name):
+    config = json.loads((INTEGRATION / name).read_text(encoding="utf-8"))["config"]
+    assert set(config["step"]["reauth_confirm"]) == {"title", "description", "data"}
+    assert "{url}" in config["step"]["reauth_confirm"]["description"]
+    assert config["abort"]["reauth_successful"]
