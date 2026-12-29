@@ -580,3 +580,53 @@ async fn a_busy_browser_does_not_end_the_recording_but_a_dead_one_does() {
     assert!(handle.is_ended());
     let _ = std::fs::remove_dir_all(&config.recordings_dir);
 }
+
+#[tokio::test]
+async fn the_recordings_list_follows_every_change_of_the_metadata() {
+    let config = test_config("meta-cache");
+    let mut ids = Vec::new();
+    for n in 0..2u64 {
+        let id = Uuid::new_v4();
+        let rec = rec_dir_of(&config, id);
+        std::fs::create_dir_all(&rec).unwrap();
+        let meta = json!({
+            "id": id, "session_id": Uuid::new_v4(), "profile": null, "node": "n",
+            "started_at_secs": 1000 - n, "ended_at_secs": 1010, "duration_seconds": 10,
+            "frame_count": 1, "size_bytes": 100, "initial_url": null, "final_url": null,
+            "title": "old", "status": "completed"
+        });
+        std::fs::write(rec.join("meta.json"), meta.to_string()).unwrap();
+        ids.push(id);
+    }
+    let titles = |list: Vec<RecordingMeta>| -> Vec<String> {
+        list.into_iter().filter_map(|m| m.title).collect()
+    };
+    let cached = || META_CACHE.lock().unwrap()[&config.recordings_dir].clone();
+    assert_eq!(titles(list_recordings(&config).await), ["old", "old"]);
+    let first = cached();
+    assert_eq!(titles(list_recordings(&config).await), ["old", "old"]);
+    assert!(
+        Arc::ptr_eq(&first, &cached()),
+        "nothing changed: not read again"
+    );
+    // Rewritten by the recorder, same length.
+    let path = rec_dir_of(&config, ids[0]).join("meta.json");
+    let mut meta = get_recording(&config, ids[0]).await.unwrap();
+    meta.title = Some("new".into());
+    write_meta(&path, &meta).await.unwrap();
+    assert_eq!(titles(list_recordings(&config).await), ["new", "old"]);
+    // Edited in place by somebody else.
+    let raw = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, raw.replace("new", "edited")).unwrap();
+    assert_eq!(titles(list_recordings(&config).await), ["edited", "old"]);
+    // Kept, and not any more.
+    for keep in [true, false] {
+        assert!(set_keep(&config, ids[0], keep).await);
+        assert_eq!(list_recordings(&config).await[0].keep, keep);
+    }
+    // Deleted.
+    assert!(delete_recording(&config, ids[0]).await);
+    assert_eq!(titles(list_recordings(&config).await), ["old"]);
+    assert_eq!(cached().len(), 1);
+    let _ = std::fs::remove_dir_all(&config.recordings_dir);
+}

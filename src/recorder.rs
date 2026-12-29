@@ -1445,13 +1445,70 @@ async fn recording_ids(config: &RecorderConfig) -> Vec<Uuid> {
     ids
 }
 
+/// Identifies one version of a `meta.json`: inode, size, and the change time
+/// (seconds, nanoseconds). Every write replaces the file, so any of them shows it.
+type MetaStamp = (u64, u64, i64, i64);
+type MetaCache = HashMap<Uuid, (MetaStamp, RecordingMeta)>;
+
+/// The parsed metadata by recordings directory. An entry only counts while the file
+/// still has its stamp, so nobody who writes or deletes one has to tell the cache.
+static META_CACHE: LazyLock<Mutex<HashMap<PathBuf, Arc<MetaCache>>>> =
+    LazyLock::new(Mutex::default);
+
+/// The recordings in `root`: the stamp of their metadata, if any, and whether they
+/// are kept.
+fn scan_recordings(root: &Path) -> Vec<(Uuid, Option<MetaStamp>, bool)> {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| {
+            let id = Uuid::parse_str(&e.file_name().to_string_lossy()).ok()?;
+            let dir = e.path();
+            let stamp = std::fs::metadata(dir.join("meta.json"))
+                .ok()
+                .map(|m| (m.ino(), m.size(), m.ctime(), m.ctime_nsec()));
+            Some((id, stamp, dir.join(KEEP_FILE).exists()))
+        })
+        .collect()
+}
+
 pub async fn list_recordings(config: &RecorderConfig) -> Vec<RecordingMeta> {
+    let root = config.recordings_dir.clone();
+    // One trip to the blocking pool, not several per recording.
+    let found = tokio::task::spawn_blocking(move || scan_recordings(&root))
+        .await
+        .unwrap_or_default();
+    let cache = || META_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let cached = cache()
+        .get(&config.recordings_dir)
+        .cloned()
+        .unwrap_or_default();
+    let mut fresh = MetaCache::new();
+    let mut changed = false;
     let mut list = Vec::new();
-    for id in recording_ids(config).await {
-        if let Some(mut meta) = load_meta(config, id).await {
-            meta.keep = kept(&rec_dir_of(config, id)).await;
-            list.push(meta);
+    for (id, stamp, keep) in found {
+        let hit = cached.get(&id).filter(|(s, _)| Some(*s) == stamp);
+        let meta = match hit {
+            Some((_, meta)) => Some(meta.clone()),
+            None => {
+                changed = true;
+                load_meta(config, id).await
+            }
+        };
+        let Some(mut meta) = meta else { continue };
+        // The stamp is older than what was read: a write in between is noticed next time.
+        if let Some(stamp) = stamp {
+            fresh.insert(id, (stamp, meta.clone()));
         }
+        meta.keep = keep;
+        list.push(meta);
+    }
+    if changed || fresh.len() != cached.len() {
+        cache().insert(config.recordings_dir.clone(), Arc::new(fresh));
     }
     list.sort_by_key(|m| std::cmp::Reverse(m.started_at_secs));
     list
