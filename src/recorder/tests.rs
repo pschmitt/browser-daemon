@@ -631,6 +631,89 @@ async fn the_recordings_list_follows_every_change_of_the_metadata() {
     let _ = std::fs::remove_dir_all(&config.recordings_dir);
 }
 
+#[test]
+fn a_lost_screenshot_is_asked_for_again_ever_more_patiently() {
+    let mut shots = Shots::default();
+    let t0 = Instant::now();
+    let secs = |n| t0 + Duration::from_secs(n);
+    let first = shots.next(t0).unwrap();
+    assert!(shots.next(secs(1)).is_none(), "one at a time");
+    let second = shots.next(secs(3)).expect("taken for lost");
+    assert!(shots.next(secs(8)).is_none(), "twice as patient");
+    let third = shots.next(secs(9)).unwrap();
+    assert!(first < second && second < third);
+    // A slow browser answers an old one: the last is still to come.
+    shots.answered(first);
+    assert!(shots.next(secs(10)).is_none());
+    shots.answered(third);
+    assert!(shots.next(secs(10)).is_some());
+    assert!(shots.next(secs(13)).is_some(), "patience starts over");
+    // A browser that never answers is asked rarely, not never.
+    let mut shots = Shots::default();
+    let asked = (0..3600).filter(|n| shots.next(secs(*n)).is_some()).count();
+    assert!((60..90).contains(&asked), "{asked} in an hour");
+}
+
+#[tokio::test]
+async fn a_grabber_that_ended_is_started_again_but_not_at_once() {
+    let grab = DisplayGrab {
+        ffmpeg: "false".into(),
+        display: ":0".into(),
+        size: (800, 600),
+    };
+    let (area, t0) = ((0, 87, 800, 512), Instant::now());
+    let mut slot = GrabberSlot::default();
+    slot.keep_running(&grab, area, t0);
+    if let Some(g) = slot.running.as_mut() {
+        g.child.wait().await.unwrap();
+    }
+    slot.keep_running(&grab, area, t0 + GRABBER_RETRY / 2);
+    assert_eq!(slot.started, Some((area, t0)));
+    let later = t0 + GRABBER_RETRY;
+    slot.keep_running(&grab, area, later);
+    assert_eq!(slot.started, Some((area, later)), "started again");
+    // One that runs is left alone, unless the area changes.
+    slot.running = Some(Grabber {
+        child: tokio::process::Command::new("sleep")
+            .arg("60")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap(),
+        latest: Arc::default(),
+    });
+    let much_later = later + GRABBER_RETRY * 10;
+    slot.keep_running(&grab, area, much_later);
+    assert_eq!(slot.started, Some((area, later)));
+    let other = (0, 87, 640, 480);
+    slot.keep_running(&grab, other, much_later);
+    assert_eq!(slot.started, Some((other, much_later)));
+}
+
+#[test]
+fn a_picture_that_was_dropped_is_taken_when_it_comes_again() {
+    let (sender, mut taken) = test_frame_sender();
+    let send = |d: &str| {
+        if let Some((at, _)) = sender.last.lock().unwrap().as_mut() {
+            *at = Instant::now().checked_sub(RECORD_FRAME_INTERVAL).unwrap();
+        }
+        let frame = ProxyRecordingFrame {
+            url: None,
+            title: None,
+            data: d.into(),
+        };
+        sender.send(frame).unwrap();
+    };
+    for i in 0..FRAME_QUEUE {
+        send(&i.to_string());
+    }
+    send("still"); // the queue is full
+    while taken().is_some() {}
+    send("still");
+    assert_eq!(taken().unwrap().data, "still");
+    send("still");
+    assert!(taken().is_none(), "shown already");
+}
+
 fn frame_line(t: u64, data: &str) -> String {
     format!("{{\"t\":{t},\"data\":\"{data}\"}}\n")
 }
@@ -674,5 +757,40 @@ async fn a_merge_never_deletes_what_it_could_not_read() {
         .unwrap();
     assert_eq!(merged.frame_count, 3);
     assert!(!exists(good) && exists(damaged));
+    let _ = std::fs::remove_dir_all(&config.recordings_dir);
+}
+
+#[tokio::test]
+async fn a_full_disk_ends_the_recording_and_counts_no_frame() {
+    let config = test_config("full");
+    let id = write_recording(&config, None);
+    let dir = rec_dir_of(&config, id);
+    let mut meta = load_meta(&config, id).await.unwrap();
+    let mut writer = Some(
+        crate::persist::private_append(Path::new("/dev/full"))
+            .await
+            .unwrap(),
+    );
+    let (mut total, mut last_t) = (0, 0);
+    write_single_frame(
+        &mut writer,
+        None,
+        &mut meta,
+        &dir.join("meta.json"),
+        &dir,
+        &mut total,
+        &mut Instant::now(),
+        &RecordingClock::new(),
+        &mut last_t,
+        &mut None,
+        &mut None,
+        "x".into(),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert!(writer.is_none(), "the loop ends without a file");
+    assert_eq!(total, 0);
     let _ = std::fs::remove_dir_all(&config.recordings_dir);
 }

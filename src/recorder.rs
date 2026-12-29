@@ -50,6 +50,9 @@ struct StampedFrame {
 /// Frames waiting for the recorder: a slow disk drops frames, it does not grow memory.
 const FRAME_QUEUE: usize = 8;
 
+/// When a frame was last taken, and its fingerprint (none: it was dropped).
+type LastFrame = (Instant, Option<u64>);
+
 /// Where the handoff view's frames (and Firefox's BiDi screenshots) go: stamped
 /// with the recording's clock when they arrive here, thinned to the recording's
 /// frame rate, dropped when the recorder cannot keep up.
@@ -57,7 +60,7 @@ const FRAME_QUEUE: usize = 8;
 pub struct FrameSender {
     tx: tokio::sync::mpsc::Sender<StampedFrame>,
     clock: Arc<RecordingClock>,
-    last: Arc<Mutex<Option<(Instant, u64)>>>,
+    last: Arc<Mutex<Option<LastFrame>>>,
 }
 
 /// The recorder is gone.
@@ -84,21 +87,21 @@ impl FrameSender {
             return Ok(());
         }
         let fingerprint = frame_fingerprint(&frame.data);
-        {
-            let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
-            let now = Instant::now();
-            if let Some((at, fp)) = *last {
-                if now.duration_since(at) < RECORD_FRAME_INTERVAL || fp == fingerprint {
-                    return Ok(());
-                }
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if let Some((at, fp)) = *last {
+            if now.duration_since(at) < RECORD_FRAME_INTERVAL || fp == Some(fingerprint) {
+                return Ok(());
             }
-            *last = Some((now, fingerprint));
         }
         let stamped = StampedFrame {
             t: duration_ms(self.clock.elapsed()),
             frame,
         };
-        match self.tx.try_send(stamped) {
+        let sent = self.tx.try_send(stamped);
+        // A dropped picture was not shown yet: the same one again is still news.
+        *last = Some((now, sent.is_ok().then_some(fingerprint)));
+        match sent {
             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => Err(RecorderClosed),
             _ => Ok(()),
         }
@@ -401,6 +404,7 @@ pub fn start_recording(
 
 #[allow(clippy::too_many_arguments)]
 async fn write_single_frame(
+    // None once a write failed (disk full): the recording ends.
     writer: &mut Option<tokio::fs::File>,
     // The flight recorder's buffer: the frame goes there instead of the file.
     ring: Option<&Arc<Mutex<flight::FlightRing>>>,
@@ -465,18 +469,26 @@ async fn write_single_frame(
             .push(frame, duration_ms(clock.elapsed()));
         return;
     }
-    let Some(writer) = writer.as_mut() else {
+    let Some(file) = writer.as_mut() else {
         return;
     };
-    if let Ok(line) = serde_json::to_string(&frame) {
-        let _ = writer.write_all(line.as_bytes()).await;
-        let _ = writer.write_all(b"\n").await;
+    if let Ok(mut line) = serde_json::to_string(&frame) {
+        line.push('\n');
+        // Flushed, or the error would only show with a later frame.
+        let written = match file.write_all(line.as_bytes()).await {
+            Ok(()) => file.flush().await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = written {
+            error!(recording_id = %meta.id, error = %e, "Could not write a frame, ending the recording");
+            *writer = None;
+            return;
+        }
         *total_frames += 1;
     }
 
     // Flush metadata every 4 seconds or every 30 frames
     if last_meta_flush.elapsed() > Duration::from_secs(4) || total_frames.is_multiple_of(30) {
-        let _ = writer.flush().await;
         let elapsed = clock.elapsed();
         meta.duration_seconds = elapsed.as_secs();
         meta.duration_ms = duration_ms(elapsed);
@@ -523,6 +535,49 @@ const FAVICON_MAX_BYTES: usize = 128 * 1024;
 /// don't belong together; then the last one stands).
 const GEOMETRY_EXPR: &str = "(() => { const s = Math.min(visualViewport.scale, 1); return [Math.round(innerWidth * s), Math.round(innerHeight * s), outerWidth === innerWidth ? outerHeight - innerHeight : null]; })()";
 const SHOT_REQUEST_ID: u64 = 1 << 30;
+/// A screenshot not answered for this long is taken for lost (a navigation can
+/// swallow one) and asked for again; twice as long after each one in a row, up to
+/// SHOT_PATIENCE_MAX, so a browser that is merely slow is not flooded.
+const SHOT_PATIENCE: Duration = Duration::from_secs(3);
+const SHOT_PATIENCE_MAX: Duration = Duration::from_secs(48);
+
+/// The screenshots asked for on one page connection: one at a time.
+#[derive(Default)]
+struct Shots {
+    /// How many were asked for; the last one's id follows from it.
+    count: u64,
+    /// When the last one was, until its answer comes.
+    waiting: Option<Instant>,
+    /// Given up on since the last answer.
+    lost: u32,
+}
+
+impl Shots {
+    /// The id for the next screenshot, unless one is still waited for.
+    fn next(&mut self, now: Instant) -> Option<u64> {
+        if let Some(since) = self.waiting {
+            let patience = SHOT_PATIENCE
+                .saturating_mul(1 << self.lost.min(8))
+                .min(SHOT_PATIENCE_MAX);
+            if now.saturating_duration_since(since) < patience {
+                return None;
+            }
+            self.lost += 1;
+        }
+        self.count += 1;
+        self.waiting = Some(now);
+        Some(SHOT_REQUEST_ID + self.count)
+    }
+
+    /// An answer came. A late one, to a screenshot given up on, does not stand for
+    /// the last one: the browser still has that to do.
+    fn answered(&mut self, id: u64) {
+        self.lost = 0;
+        if id == SHOT_REQUEST_ID + self.count {
+            self.waiting = None;
+        }
+    }
+}
 /// A browser that takes connections but does not answer for this long is given up on.
 const PORT_SILENT_LIMIT: Duration = Duration::from_secs(60);
 /// Recorded frames are scaled to fit this box.
@@ -641,7 +696,7 @@ async fn record_session_loop(
     let mut last_t: u64 = 0;
     // With a display of its own: frames grabbed from it (DisplayGrab), the newest
     // one picked up per tick; (toolbar height, width, height) of the page on it.
-    let mut grabber: Option<Grabber> = None;
+    let mut grabber = GrabberSlot::default();
     let mut last_grab: Vec<u8> = Vec::new();
     let mut geometry: Option<(u32, u32, u32)> = None;
     let mut chrome_h: u32 = 87;
@@ -649,8 +704,8 @@ async fn record_session_loop(
     // Since when the DevTools port gives no answer.
     let mut silent_since: Option<Instant> = None;
 
-    // Main recording loop
-    while !stop_flag.load(Ordering::SeqCst) {
+    // Main recording loop; without a file (a write failed) there is nothing to do.
+    while !stop_flag.load(Ordering::SeqCst) && (ring.is_some() || frames_writer.is_some()) {
         // 1. Drain any proxy frames that arrived from handoff.html
         while let Ok(pf) = frame_rx.try_recv() {
             last_proxy_frame = Some(Instant::now());
@@ -759,10 +814,6 @@ async fn record_session_loop(
         };
 
         let current_target_id = target_id.clone();
-        let current_target_is_blank = target
-            .get("url")
-            .and_then(|v| v.as_str())
-            .is_none_or(|u| u == "about:blank" || u.is_empty());
 
         if let Some(u) = target.get("url").and_then(|v| v.as_str()) {
             if !u.is_empty() && u != "about:blank" {
@@ -813,14 +864,12 @@ async fn record_session_loop(
             .send(Message::Text(enable_cmd.to_string().into()))
             .await;
 
-        let mut last_bg_frame_time = Instant::now();
         // The user may switch tabs: follow the visible one.
         let mut tab_check = tokio::time::interval(TAB_CHECK_INTERVAL);
         tab_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut shot_timer = tokio::time::interval(RECORD_FRAME_INTERVAL);
         shot_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut next_shot_id = SHOT_REQUEST_ID;
-        let mut shot_in_flight = false;
+        let mut shots = Shots::default();
         let mut last_shot = String::new();
         // CSS viewport size, for scaling screenshots down to RECORD_MAX.
         let mut viewport: Option<(f64, f64)> = None;
@@ -843,7 +892,7 @@ async fn record_session_loop(
             .unwrap_or_else(Instant::now);
 
         // Inner frame loop for this page
-        while !stop_flag.load(Ordering::SeqCst) {
+        while !stop_flag.load(Ordering::SeqCst) && (ring.is_some() || frames_writer.is_some()) {
             tokio::select! {
                 // If proxy frame arrives, handoff.html was connected!
                 proxy_frame = frame_rx.recv() => {
@@ -907,15 +956,14 @@ async fn record_session_loop(
                     if let Some(ref g) = grab {
                         // From the display: no screenshot, so no repaint in the live view.
                         let want = geometry.and_then(|(ch, w, h)| g.region(ch, w, h));
-                        if want.is_some() && grabber.as_ref().map(|gr| gr.region) != want {
-                            grabber = want.and_then(|r| g.start(r));
+                        if let Some(region) = want {
+                            grabber.keep_running(g, region, Instant::now());
                         }
-                        let frame = grabber.as_ref().and_then(|gr| gr.latest.lock().unwrap().take());
+                        let frame = grabber.running.as_ref().and_then(|gr| gr.latest.lock().unwrap().take());
                         if let Some(jpeg) = frame.filter(|f| *f != last_grab) {
                             use base64::Engine as _;
                             let data = base64::engine::general_purpose::STANDARD.encode(&jpeg);
                             last_grab = jpeg;
-                            last_bg_frame_time = Instant::now();
                             write_single_frame(
                                 &mut frames_writer,
                                 ring.as_ref(),
@@ -934,26 +982,26 @@ async fn record_session_loop(
                                 None,
                             ).await;
                         }
-                    } else if !shot_in_flight {
-                        next_shot_id += 1;
+                    } else if let Some(shot_id) = shots.next(Instant::now()) {
                         let mut params = serde_json::json!({ "format": "jpeg", "quality": 60 });
                         if let Some((w, h)) = viewport {
                             let scale = (RECORD_MAX.0 / w).min(RECORD_MAX.1 / h).min(1.0);
                             params["clip"] = serde_json::json!({ "x": 0, "y": 0, "width": w, "height": h, "scale": scale });
                         }
-                        let cmd = serde_json::json!({ "id": next_shot_id, "method": "Page.captureScreenshot", "params": params });
-                        shot_in_flight = write.send(Message::Text(cmd.to_string().into())).await.is_ok();
+                        let cmd = serde_json::json!({ "id": shot_id, "method": "Page.captureScreenshot", "params": params });
+                        if write.send(Message::Text(cmd.to_string().into())).await.is_err() {
+                            break;
+                        }
                     }
                 }
-                msg_res = tokio::time::timeout(Duration::from_millis(600), read.next()) => {
+                msg_res = read.next() => {
                     match msg_res {
-                        Ok(Some(Ok(Message::Text(text)))) => {
+                        Some(Ok(Message::Text(text))) => {
                             if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
                                 let method = val.get("method").and_then(|v| v.as_str()).unwrap_or("");
                                 let reply_id = val.get("id").and_then(|v| v.as_u64());
-                                if reply_id.is_some_and(|id| id >= SHOT_REQUEST_ID) {
-                                    shot_in_flight = false;
-                                    last_bg_frame_time = Instant::now();
+                                if let Some(id) = reply_id.filter(|id| *id >= SHOT_REQUEST_ID) {
+                                    shots.answered(id);
                                     // Unchanged picture: nothing to record.
                                     if let Some(data) = val.pointer("/result/data").and_then(|v| v.as_str()) {
                                         if data != last_shot {
@@ -1061,43 +1109,14 @@ async fn record_session_loop(
                                 }
                             }
                         }
-                        Ok(Some(Ok(Message::Close(_)))) | Ok(None) => {
+                        Some(Ok(Message::Close(_))) | None => {
                             // Page closed
                             debug!(recording_id = %recording_id, "Page connection closed");
                             break;
                         }
-                        Ok(Some(Err(e))) => {
+                        Some(Err(e)) => {
                             debug!(recording_id = %recording_id, error = %e, "WebSocket error");
                             break;
-                        }
-                        // Timeout hit (no messages for 600ms)
-                        Err(_) if last_bg_frame_time.elapsed() > Duration::from_secs(2) => {
-                            let check_url = format!("http://127.0.0.1:{}/json/list", port);
-                            if let Ok(res) = http_client.get(&check_url).send().await {
-                                if let Ok(targets) = res.json::<Vec<serde_json::Value>>().await {
-                                    let still_exists = targets.iter().any(|t| {
-                                        t.get("id").and_then(|v| v.as_str()) == Some(current_target_id.as_str())
-                                    });
-                                    let has_better_target = targets.iter().any(|t| {
-                                        t.get("type").and_then(|v| v.as_str()) == Some("page")
-                                            && t.get("id").and_then(|v| v.as_str()) != Some(current_target_id.as_str())
-                                            && t.get("url").and_then(|v| v.as_str()).is_some_and(|u| {
-                                                u != "about:blank" && !u.is_empty() && !u.starts_with("chrome-extension://")
-                                            })
-                                    });
-                                    if !still_exists || (current_target_is_blank && has_better_target) {
-                                        debug!(recording_id = %recording_id, "Target closed or better target appeared, switching");
-                                        break;
-                                    }
-
-                                    // A screenshot got lost (navigation): ask again.
-                                    shot_in_flight = false;
-                                    last_bg_frame_time = Instant::now();
-                                }
-                            } else {
-                                // Port died
-                                break;
-                            }
                         }
                         _ => {}
                     }
@@ -1111,9 +1130,7 @@ async fn record_session_loop(
 
     // No more frames: whoever holds the handle sees that the recorder ended.
     drop(frame_rx);
-    if let Some(w) = frames_writer.as_mut() {
-        let _ = w.flush().await;
-    }
+    let write_failed = frames_writer.is_none();
     drop(frames_writer);
     if ring.is_some() {
         // Nothing to finalize: the buffer is saved on request.
@@ -1143,9 +1160,14 @@ async fn record_session_loop(
     meta.size_bytes = size_bytes;
     meta.final_url = current_url;
     meta.title = current_title;
-    meta.status = "completed".to_string();
+    meta.status = if write_failed {
+        "interrupted"
+    } else {
+        "completed"
+    }
+    .to_string();
 
-    let _ = write_meta(&meta_file, &meta).await;
+    let described = write_meta(&meta_file, &meta).await.is_ok();
 
     info!(
         recording_id = %recording_id,
@@ -1165,6 +1187,13 @@ async fn record_session_loop(
     } else {
         // Trigger auto-vacuum
         vacuum_recordings(&config).await;
+        // The disk was full: there may be room now. Otherwise it reads "recording"
+        // until the next start.
+        if !described && rec_dir.is_dir() {
+            if let Err(e) = write_meta(&meta_file, &meta).await {
+                error!(recording_id = %recording_id, error = %e, "Could not finalize the recording's metadata");
+            }
+        }
     }
 }
 
@@ -1970,9 +1999,39 @@ pub struct DisplayGrab {
 /// One ffmpeg grabbing an area of the display at the recording's frame rate; the
 /// newest JPEG is kept for the recorder to pick up.
 struct Grabber {
-    region: (u32, u32, u32, u32),
-    _child: tokio::process::Child,
+    child: tokio::process::Child,
     latest: Arc<std::sync::Mutex<Option<Vec<u8>>>>,
+}
+
+/// How long after its start a grabber that ended is started again.
+const GRABBER_RETRY: Duration = Duration::from_secs(5);
+
+/// The recording's grabber, and what it was last started for.
+#[derive(Default)]
+struct GrabberSlot {
+    running: Option<Grabber>,
+    started: Option<((u32, u32, u32, u32), Instant)>,
+}
+
+impl GrabberSlot {
+    /// Start one when the area changed, or when the last one ended (not in a tight
+    /// loop: the display may be gone).
+    fn keep_running(&mut self, grab: &DisplayGrab, region: (u32, u32, u32, u32), now: Instant) {
+        if let Some((of, at)) = self.started {
+            let alive = self
+                .running
+                .as_mut()
+                .is_some_and(|g| matches!(g.child.try_wait(), Ok(None)));
+            if of == region && (alive || now.saturating_duration_since(at) < GRABBER_RETRY) {
+                return;
+            }
+            if of == region {
+                warn!(display = %grab.display, "The recording grabber ended, starting it again");
+            }
+        }
+        self.started = Some((region, now));
+        self.running = grab.start(region);
+    }
 }
 
 impl DisplayGrab {
@@ -2035,11 +2094,7 @@ impl DisplayGrab {
                 }
             }
         });
-        Some(Grabber {
-            region,
-            _child: child,
-            latest,
-        })
+        Some(Grabber { child, latest })
     }
 }
 
