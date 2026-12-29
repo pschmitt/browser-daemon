@@ -17,7 +17,7 @@ CONF_DEFAULT_NODE: Final = "default_node"
 CONF_DEFAULT_PROFILE: Final = "default_profile"
 
 # Defaults
-DEFAULT_URL: Final = "https://browser.fnuc.ts.brkn.lol"
+DEFAULT_URL: Final = "https://browser-daemon.example"
 DEFAULT_POLL_INTERVAL: Final = 30
 DEFAULT_TIMEOUT: Final = 15
 
