@@ -818,3 +818,18 @@ def test_every_translation_has_the_reauth_step(name):
     assert set(config["step"]["reauth_confirm"]) == {"title", "description", "data"}
     assert "{url}" in config["step"]["reauth_confirm"]["description"]
     assert config["abort"]["reauth_successful"]
+
+
+def test_the_lists_behind_the_counters_are_not_recorded():
+    data = {"local_node": {"name": "a"}, "nodes": {"a": {"storage_used_bytes": 1}}}
+    given = {
+        key
+        for desc in sensor_platform.MESH_SENSOR_DESCRIPTIONS
+        for key in sensor_platform.mesh_attributes(desc.key, data)
+    } | {
+        key
+        for desc in sensor_platform.NODE_SENSOR_DESCRIPTIONS
+        for key in sensor_platform.node_attributes(desc.key, "a", data)
+    }
+    for cls in (sensor_platform.BrowserDaemonMeshSensor, sensor_platform.BrowserDaemonNodeSensor):
+        assert given <= cls._unrecorded_attributes

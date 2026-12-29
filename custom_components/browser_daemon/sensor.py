@@ -141,6 +141,13 @@ MESH_METADATA_DESCRIPTIONS: tuple[SensorEntityDescription, ...] = (
 )
 
 
+# The lists behind the counters: they change with every poll, so they stay out of the
+# recorder's database.
+LIST_ATTRIBUTES = frozenset(
+    {"nodes", "online", "offline", "sessions", "profiles", "latest", "by_node"}
+)
+
+
 def _compact(items: list[dict[str, Any]], *keys: str) -> list[dict[str, Any]]:
     """Keep only the named keys of each item (attributes stay small)."""
     return [{k: i.get(k) for k in keys if i.get(k) is not None} for i in items]
@@ -318,6 +325,7 @@ class BrowserDaemonMeshSensor(BrowserDaemonEntity, SensorEntity):
     """Mesh-level sensor for Browser Daemon."""
 
     entity_description: SensorEntityDescription
+    _unrecorded_attributes = LIST_ATTRIBUTES
 
     def __init__(
         self,
@@ -349,6 +357,7 @@ class BrowserDaemonNodeSensor(BrowserDaemonNodeEntity, SensorEntity):
     """Node-specific sensor for Browser Daemon."""
 
     entity_description: SensorEntityDescription
+    _unrecorded_attributes = LIST_ATTRIBUTES
 
     def __init__(
         self,
