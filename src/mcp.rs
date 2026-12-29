@@ -38,7 +38,7 @@ use clap::Args;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child as Proc, ChildStdin, Command};
-use tokio::sync::{oneshot, Mutex};
+use tokio::sync::{oneshot, watch, Mutex};
 
 use crate::secrets;
 use crate::MeshOverview;
@@ -131,6 +131,28 @@ anything else only a person may do, call browser_ask_human when it is listed. \
 Label your session with browser_set_topic when you start and when the task changes. \
 browser_take_screenshot blacks out credentials; use browser_take_screenshot_unsafe only when \
 that gets in the way of the task.";
+
+tokio::task_local! {
+    /// Whether the client cancelled the tool call this task works on. Only what is
+    /// asked of the browser tools looks at it: the call itself runs to its end, so
+    /// that nothing is left half done (a line half written, a snapshot not masked).
+    static CANCELLED: watch::Receiver<bool>;
+}
+
+fn is_cancelled() -> bool {
+    CANCELLED.try_with(|c| *c.borrow()).unwrap_or(false)
+}
+
+/// Completes when the client cancels this task's tool call, if it ever does.
+async fn cancelled() {
+    if let Ok(mut call) = CANCELLED.try_with(Clone::clone) {
+        let gone = call.wait_for(|c| *c).await.is_err();
+        if !gone {
+            return;
+        }
+    }
+    std::future::pending().await
+}
 
 /// A node and profile the browser runs on.
 #[derive(Clone)]
@@ -231,6 +253,9 @@ impl Child {
     }
 
     async fn request(&self, method: &str, params: Value, wait: Duration) -> Rpc {
+        if is_cancelled() {
+            return Err((-32000, "The call was cancelled".into()));
+        }
         let id = self.next.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         {
@@ -248,19 +273,32 @@ impl Child {
             self.pending.lock().await.remove(&id);
             return Err((-32000, "The browser tools stopped".into()));
         }
-        match tokio::time::timeout(wait, rx).await {
-            Ok(Ok(resp)) => match resp.get("error") {
-                Some(e) => Err((
-                    e["code"].as_i64().unwrap_or(-32000),
-                    e["message"].as_str().unwrap_or("error").to_string(),
-                )),
-                None => Ok(resp.get("result").cloned().unwrap_or(Value::Null)),
+        let why = tokio::select! {
+            answer = tokio::time::timeout(wait, rx) => match answer {
+                Ok(Ok(resp)) => {
+                    return match resp.get("error") {
+                        Some(e) => Err((
+                            e["code"].as_i64().unwrap_or(-32000),
+                            e["message"].as_str().unwrap_or("error").to_string(),
+                        )),
+                        None => Ok(resp.get("result").cloned().unwrap_or(Value::Null)),
+                    }
+                }
+                _ => "The browser tools stopped or took too long",
             },
-            _ => {
-                self.pending.lock().await.remove(&id);
-                Err((-32000, "The browser tools stopped or took too long".into()))
-            }
+            () = cancelled() => "The call was cancelled",
+        };
+        // Nobody waits for it any more: they need not go on with it.
+        let unanswered = self.pending.lock().await.remove(&id).is_some();
+        if unanswered && method != "initialize" {
+            self.write(&json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": { "requestId": id, "reason": why },
+            }))
+            .await;
         }
+        Err((-32000, why.into()))
     }
 
     fn is_alive(&self) -> bool {
@@ -322,6 +360,8 @@ struct State {
     listed: std::sync::Mutex<Option<Vec<String>>>,
     /// A background retry of the browser tools is running.
     retrying: AtomicBool,
+    /// The client's tool calls being worked on, by request id, to cancel them.
+    calls: std::sync::Mutex<HashMap<String, watch::Sender<bool>>>,
 }
 
 pub async fn run(args: McpArgs) -> R<()> {
@@ -389,14 +429,21 @@ pub async fn run(args: McpArgs) -> R<()> {
         stdout: Mutex::new(tokio::io::stdout()),
         listed: std::sync::Mutex::new(None),
         retrying: AtomicBool::new(false),
+        calls: std::sync::Mutex::new(HashMap::new()),
     });
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     while let Some(line) = lines.next_line().await? {
         let Ok(msg) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
+        // In the order they come: a call is known before it can be cancelled.
+        if msg["method"] == "notifications/cancelled" {
+            state.cancel_call(&msg["params"]["requestId"]);
+            continue;
+        }
+        let call = state.track_call(&msg);
         let st = state.clone();
-        tokio::spawn(async move { st.handle(msg).await });
+        tokio::spawn(async move { st.handle(msg, call).await });
     }
     for file in state.exports.lock().unwrap().drain(..) {
         let _ = std::fs::remove_file(file);
@@ -1045,7 +1092,51 @@ impl State {
         let _ = out.flush().await;
     }
 
-    async fn handle(self: &Arc<Self>, msg: Value) {
+    /// Makes a tool call cancellable. Not browser_use: once begun it is finished, or
+    /// a browser (an ephemeral node, too) would be left running that nobody uses.
+    fn track_call(&self, msg: &Value) -> Option<watch::Receiver<bool>> {
+        let id = msg.get("id")?;
+        if msg["method"] != "tools/call" || msg["params"]["name"] == "browser_use" {
+            return None;
+        }
+        let (tx, rx) = watch::channel(false);
+        self.calls.lock().unwrap().insert(id.to_string(), tx);
+        Some(rx)
+    }
+
+    /// The client no longer waits for a request. One that is unknown or already
+    /// answered is ignored.
+    fn cancel_call(&self, id: &Value) {
+        if let Some(call) = self.calls.lock().unwrap().get(&id.to_string()) {
+            call.send_replace(true);
+        }
+    }
+
+    /// `tools_call`, until the client cancels it; None then, as it gets no answer.
+    async fn cancellable_call(
+        self: &Arc<Self>,
+        id: &Value,
+        params: Value,
+        call: watch::Receiver<bool>,
+    ) -> Option<Rpc> {
+        let started = std::time::SystemTime::now() - Duration::from_secs(1);
+        let result = CANCELLED.scope(call.clone(), self.tools_call(params)).await;
+        self.calls.lock().unwrap().remove(&id.to_string());
+        if !*call.borrow() {
+            return Some(result);
+        }
+        // The browser tools may still write the snapshot of what they were doing.
+        let state = self.clone();
+        tokio::spawn(async move {
+            for secs in [2, 8, 50] {
+                tokio::time::sleep(Duration::from_secs(secs)).await;
+                state.redact_output(started).await;
+            }
+        });
+        None
+    }
+
+    async fn handle(self: &Arc<Self>, msg: Value, call: Option<watch::Receiver<bool>>) {
         let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
         let Some(id) = msg.get("id").cloned() else {
             return; // notifications need no answer
@@ -1075,7 +1166,13 @@ impl State {
             }
             "ping" => Ok(json!({})),
             "tools/list" => Ok(self.clone().tools_list().await),
-            "tools/call" => self.tools_call(params).await,
+            "tools/call" => match call {
+                Some(call) => match self.cancellable_call(&id, params, call).await {
+                    Some(result) => result,
+                    None => return,
+                },
+                None => self.tools_call(params).await,
+            },
             other => Err((-32601, format!("Method not found: {other}"))),
         };
         self.send(match result {
@@ -1164,6 +1261,18 @@ impl State {
         secrets::redact_str(text, &self.filled.lock().unwrap())
     }
 
+    /// Playwright MCP links its snapshots as files, which show a field's value even
+    /// when the screen shows dots: masks the ones written since `started`.
+    async fn redact_output(&self, started: std::time::SystemTime) {
+        let filled = self.filled.lock().unwrap().clone();
+        if filled.is_empty() {
+            return;
+        }
+        let dir = self.out_dir.clone();
+        let _ = tokio::task::spawn_blocking(move || secrets::redact_files(&dir, started, &filled))
+            .await;
+    }
+
     async fn tools_call(&self, params: Value) -> Rpc {
         let started = std::time::SystemTime::now() - Duration::from_secs(1);
         let mut result = self.tools_call_raw(params).await;
@@ -1171,21 +1280,16 @@ impl State {
             .as_mut()
             .map(|r| r.get_mut("content").and_then(Value::as_array_mut))
         {
-            if let Some(note) = self.restarted.lock().unwrap().take() {
+            // A cancelled call is not answered: the next one says it.
+            let note = (!is_cancelled()).then(|| self.restarted.lock().unwrap().take());
+            if let Some(note) = note.flatten() {
                 content.push(json!({ "type": "text", "text": note }));
             }
         }
+        // Before the agent can read them.
+        self.redact_output(started).await;
         // Whatever comes back, results and errors alike, goes through the mask.
         let filled = self.filled.lock().unwrap().clone();
-        if !filled.is_empty() {
-            // Playwright MCP links its snapshots as files, which show a field's
-            // value even when the screen shows dots: mask them before the agent can read them.
-            let dir = self.out_dir.clone();
-            let secrets = filled.clone();
-            let _ =
-                tokio::task::spawn_blocking(move || secrets::redact_files(&dir, started, &secrets))
-                    .await;
-        }
         match &mut result {
             Ok(v) => secrets::redact(v, &filled),
             Err((_, message)) => *message = secrets::redact_str(message, &filled),
@@ -1490,6 +1594,9 @@ impl State {
         }
         let submit = !card && args["submit"].as_bool().unwrap_or(false);
         let session_id = self.page_session(&child.target.url, &page_id).await;
+        if is_cancelled() {
+            return Err("The call was cancelled: nothing typed".into());
+        }
         let mut req = self
             .http
             .post(format!(
@@ -4804,6 +4911,7 @@ done
                 stdout: Mutex::new(tokio::io::stdout()),
                 listed: Default::default(),
                 retrying: AtomicBool::new(false),
+                calls: Default::default(),
             });
             Self { dir, state }
         }
@@ -4854,16 +4962,87 @@ done
             .as_str()
             .unwrap()
             .to_string();
-        assert!(note.contains("started again on profile work on n1"), "{note}");
+        assert!(
+            note.contains("started again on profile work on n1"),
+            "{note}"
+        );
         // Said once.
         assert!(!fake.call("x").await.to_string().contains("started again"));
         let log = fake.log();
         let starts: Vec<&str> = log.lines().filter(|l| l.starts_with("start ")).collect();
         assert_eq!(
-            starts,
-            ["start ws://127.0.0.1:1/chromium?profile=work"; 2],
+            starts, ["start ws://127.0.0.1:1/chromium?profile=work"; 2],
             "one restart, same browser"
         );
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_call_is_passed_on_and_leaves_the_browser_tools_running() {
+        let fake = Fake::with_profile().await;
+        let msg = json!({ "jsonrpc": "2.0", "id": "c-1", "method": "tools/call",
+            "params": { "name": "hang", "arguments": {} } });
+        let call = fake.state.track_call(&msg).unwrap();
+        let running = {
+            let state = fake.state.clone();
+            let params = msg["params"].clone();
+            tokio::spawn(async move { state.cancellable_call(&msg["id"], params, call).await })
+        };
+        // The number the browser tools know the call by.
+        let mut hung = None;
+        for _ in 0..200 {
+            let log = fake.log();
+            hung = log
+                .lines()
+                .find_map(|l| l.strip_prefix("hang ")?.parse::<u64>().ok());
+            if hung.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let hung = hung.expect("the call reached the browser tools");
+        // Another call's id changes nothing.
+        fake.state.cancel_call(&json!("c-2"));
+        assert!(!running.is_finished());
+        fake.state.cancel_call(&json!("c-1"));
+        let answer = tokio::time::timeout(Duration::from_secs(5), running)
+            .await
+            .expect("ends at once")
+            .unwrap();
+        assert!(answer.is_none(), "a cancelled call is not answered");
+        assert!(fake.state.calls.lock().unwrap().is_empty());
+        let child = fake.state.child.lock().await.as_ref().unwrap().clone();
+        assert!(child.is_alive() && child.pending.lock().await.is_empty());
+        // The same browser tools take the next call, after the cancellation.
+        assert_eq!(fake.call("x").await["content"][0]["text"], "ok");
+        let log = fake.log();
+        let told: Vec<Value> = log
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .filter(|m: &Value| m["method"] == "notifications/cancelled")
+            .collect();
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0]["params"]["requestId"], hung);
+        assert_eq!(log.lines().filter(|l| l.starts_with("start ")).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn only_tool_calls_that_can_stop_are_cancellable() {
+        let state = Fake::new().state;
+        let msg = |method: &str, tool: &str| json!({ "id": 1, "method": method, "params": { "name": tool } });
+        assert!(state.track_call(&msg("tools/list", "")).is_none());
+        assert!(state
+            .track_call(&msg("tools/call", "browser_use"))
+            .is_none());
+        let call = state
+            .track_call(&msg("tools/call", "browser_click"))
+            .unwrap();
+        // Finished calls are forgotten; a late cancellation is nothing.
+        let done = state
+            .cancellable_call(&json!(1), json!({ "name": "browser_unshare" }), call)
+            .await;
+        assert!(done.is_some());
+        assert!(state.calls.lock().unwrap().is_empty());
+        state.cancel_call(&json!(1));
     }
 
     #[tokio::test]
