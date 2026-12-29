@@ -85,12 +85,16 @@ fn clean(text: &str) -> Result<String, &'static str> {
     Ok(text.to_string())
 }
 
+fn parse(path: &Path, bytes: &[u8]) -> Vec<Note> {
+    serde_json::from_slice(bytes).unwrap_or_else(|e| {
+        warn!(path = %path.display(), error = %e, "Ignoring unreadable notes");
+        Vec::new()
+    })
+}
+
 async fn read(path: &Path) -> Vec<Note> {
     match fs::read(path).await {
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-            warn!(path = %path.display(), error = %e, "Ignoring unreadable notes");
-            Vec::new()
-        }),
+        Ok(bytes) => parse(path, &bytes),
         Err(_) => Vec::new(),
     }
 }
@@ -156,36 +160,29 @@ pub async fn session_summary(state: &AppState, id: Uuid) -> Option<NotesSummary>
 
 /// Every item of this node with notes: `"<kind>/<id>"` -> summary (profiles by id).
 pub async fn summaries(state: &AppState) -> HashMap<String, NotesSummary> {
-    let mut out = HashMap::new();
-    let sessions: Vec<Uuid> = state.sessions.read().await.keys().copied().collect();
-    for id in sessions {
-        let notes = read(&sessions_dir(state).join(format!("{id}.json"))).await;
-        if let Some(sum) = NotesSummary::of(&notes) {
-            out.insert(format!("session/{id}"), sum);
-        }
-    }
-    for p in profiles::list(&state.config.profiles_dir).await {
-        let notes = read(&p.dir.join(FILE)).await;
-        if let Some(sum) = NotesSummary::of(&notes) {
-            out.insert(format!("profile/{}", p.meta.id), sum);
-        }
-    }
-    if let Ok(mut dir) = fs::read_dir(&state.recorder_config.recordings_dir).await {
-        while let Ok(Some(entry)) = dir.next_entry().await {
-            let path = entry.path().join(FILE);
-            if !fs::try_exists(&path).await.unwrap_or(false) {
-                continue;
-            }
-            let notes = read(&path).await;
-            if let Some(sum) = NotesSummary::of(&notes) {
-                out.insert(
-                    format!("recording/{}", entry.file_name().to_string_lossy()),
-                    sum,
-                );
-            }
-        }
-    }
-    out
+    static CACHE: std::sync::LazyLock<recorder::FileCache<NotesSummary>> =
+        std::sync::LazyLock::new(recorder::FileCache::new);
+    let dir = sessions_dir(state);
+    let mut files: Vec<(String, PathBuf)> = state
+        .sessions
+        .read()
+        .await
+        .keys()
+        .map(|id| (format!("session/{id}"), dir.join(format!("{id}.json"))))
+        .collect();
+    files.extend(
+        profiles::list(&state.config.profiles_dir)
+            .await
+            .into_iter()
+            .map(|p| (format!("profile/{}", p.meta.id), p.dir.join(FILE))),
+    );
+    let recordings = state.recorder_config.recordings_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        files.extend(recorder::files_of_recordings(&recordings, FILE));
+        CACHE.read_all(files, |path, bytes| NotesSummary::of(&parse(path, bytes)))
+    })
+    .await
+    .unwrap_or_default()
 }
 
 // --------------------------------------------------------------------- API

@@ -517,26 +517,27 @@ pub async fn change_item(
 
 /// The labels of this node's sessions and recordings, `"<kind>/<id>"` -> labels.
 pub async fn items(state: &AppState) -> HashMap<String, Vec<String>> {
-    let mut out = HashMap::new();
-    let sessions: Vec<Uuid> = state.sessions.read().await.keys().copied().collect();
-    for id in sessions {
-        let labels = read_list(&sessions_dir(state).join(format!("{id}.json"))).await;
-        if !labels.is_empty() {
-            out.insert(format!("session/{id}"), labels);
-        }
-    }
-    if let Ok(mut dir) = fs::read_dir(&state.recorder_config.recordings_dir).await {
-        while let Ok(Some(entry)) = dir.next_entry().await {
-            let labels = read_list(&entry.path().join(FILE)).await;
-            if !labels.is_empty() {
-                out.insert(
-                    format!("recording/{}", entry.file_name().to_string_lossy()),
-                    labels,
-                );
-            }
-        }
-    }
-    out
+    static CACHE: std::sync::LazyLock<recorder::FileCache<Vec<String>>> =
+        std::sync::LazyLock::new(recorder::FileCache::new);
+    let dir = sessions_dir(state);
+    let mut files: Vec<(String, PathBuf)> = state
+        .sessions
+        .read()
+        .await
+        .keys()
+        .map(|id| (format!("session/{id}"), dir.join(format!("{id}.json"))))
+        .collect();
+    let recordings = state.recorder_config.recordings_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        files.extend(recorder::files_of_recordings(&recordings, FILE));
+        CACHE.read_all(files, |_, bytes| {
+            serde_json::from_slice(bytes)
+                .ok()
+                .filter(|labels: &Vec<String>| !labels.is_empty())
+        })
+    })
+    .await
+    .unwrap_or_default()
 }
 
 /// Take `old` off every item of this node (or put `new` there instead).

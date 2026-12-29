@@ -794,3 +794,33 @@ async fn a_full_disk_ends_the_recording_and_counts_no_frame() {
     assert_eq!(total, 0);
     let _ = std::fs::remove_dir_all(&config.recordings_dir);
 }
+
+#[test]
+fn small_files_are_read_again_only_when_they_changed() {
+    let config = test_config("file-cache");
+    let dir = config.recordings_dir.join("one");
+    std::fs::create_dir(&dir).unwrap();
+    let cache = FileCache::new();
+    let reads = std::cell::Cell::new(0);
+    let look = || {
+        cache.read_all(files_of_recordings(&config.recordings_dir, "x"), |_, b| {
+            reads.set(reads.get() + 1);
+            (!b.is_empty()).then_some(b.len())
+        })
+    };
+    assert!(look().is_empty());
+    std::fs::write(dir.join("x"), "abc").unwrap();
+    assert_eq!(look()["recording/one"], 3);
+    assert_eq!(look()["recording/one"], 3);
+    assert_eq!(reads.get(), 1);
+    std::fs::write(dir.join("x"), "abcd").unwrap();
+    assert_eq!(look()["recording/one"], 4);
+    // Nothing of interest in it: remembered as well.
+    std::fs::write(dir.join("x"), "").unwrap();
+    assert!(look().is_empty() && look().is_empty());
+    assert_eq!(reads.get(), 3);
+    std::fs::remove_file(dir.join("x")).unwrap();
+    assert!(look().is_empty());
+    assert!(cache.0.lock().unwrap().is_empty(), "forgotten");
+    let _ = std::fs::remove_dir_all(&config.recordings_dir);
+}

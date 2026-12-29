@@ -1484,10 +1484,69 @@ type MetaCache = HashMap<Uuid, (MetaStamp, RecordingMeta)>;
 static META_CACHE: LazyLock<Mutex<HashMap<PathBuf, Arc<MetaCache>>>> =
     LazyLock::new(Mutex::default);
 
+fn stamp(m: &std::fs::Metadata) -> MetaStamp {
+    use std::os::unix::fs::MetadataExt;
+    (m.ino(), m.size(), m.ctime(), m.ctime_nsec())
+}
+
+/// What was read from small files that every overview needs (notes, labels), kept
+/// while a file has its stamp. Like the metadata: writers need not tell it.
+pub(crate) struct FileCache<T>(Mutex<HashMap<PathBuf, (MetaStamp, Option<T>)>>);
+
+impl<T: Clone> FileCache<T> {
+    pub(crate) fn new() -> Self {
+        Self(Mutex::default())
+    }
+
+    /// What `parse` makes of each file that exists, by its key; files that are not
+    /// among `files` are forgotten. Blocks: not for the async workers.
+    pub(crate) fn read_all(
+        &self,
+        files: Vec<(String, PathBuf)>,
+        parse: impl Fn(&Path, &[u8]) -> Option<T>,
+    ) -> HashMap<String, T> {
+        let mut known = std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut fresh = HashMap::new();
+        let mut out = HashMap::new();
+        for (key, path) in files {
+            // Before the read: a write in between is noticed next time.
+            let Ok(now) = std::fs::metadata(&path).map(|m| stamp(&m)) else {
+                continue;
+            };
+            let value = match known.remove(&path) {
+                Some((of, value)) if of == now => value,
+                _ => match std::fs::read(&path) {
+                    Ok(bytes) => parse(&path, &bytes),
+                    Err(_) => continue,
+                },
+            };
+            if let Some(ref v) = value {
+                out.insert(key, v.clone());
+            }
+            fresh.insert(path, (now, value));
+        }
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = fresh;
+        out
+    }
+}
+
+/// `file` of every directory in `root`, keyed `recording/<directory>`. Blocks.
+pub(crate) fn files_of_recordings(root: &Path, file: &str) -> Vec<(String, PathBuf)> {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|e| {
+            let key = format!("recording/{}", e.file_name().to_string_lossy());
+            (key, e.path().join(file))
+        })
+        .collect()
+}
+
 /// The recordings in `root`: the stamp of their metadata, if any, and whether they
 /// are kept.
 fn scan_recordings(root: &Path) -> Vec<(Uuid, Option<MetaStamp>, bool)> {
-    use std::os::unix::fs::MetadataExt;
     let Ok(entries) = std::fs::read_dir(root) else {
         return Vec::new();
     };
@@ -1499,7 +1558,7 @@ fn scan_recordings(root: &Path) -> Vec<(Uuid, Option<MetaStamp>, bool)> {
             let dir = e.path();
             let stamp = std::fs::metadata(dir.join("meta.json"))
                 .ok()
-                .map(|m| (m.ino(), m.size(), m.ctime(), m.ctime_nsec()));
+                .map(|m| stamp(&m));
             Some((id, stamp, dir.join(KEEP_FILE).exists()))
         })
         .collect()
