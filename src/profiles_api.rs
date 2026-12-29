@@ -240,7 +240,8 @@ pub(crate) async fn api_session_save_as_profile(
             true,
             false,
             urls,
-            None,
+            // A session kept out of the vault stays out of it.
+            Some(session.vault.load(Ordering::Relaxed)),
         )
         .await
         .map_err(|(status, msg)| api_error(status, msg))?;
