@@ -22,6 +22,7 @@
 //! site; a navigation started by our own page is same-site.
 
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -31,11 +32,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use base64::Engine;
-use openidconnect::core::{CoreAuthenticationFlow, CoreClient, CoreProviderMetadata};
+use openidconnect::core::{CoreAuthenticationFlow, CoreClient, CoreIdToken, CoreProviderMetadata};
 use openidconnect::reqwest;
 use openidconnect::{
-    AuthorizationCode, ClientId, ClientSecret, CsrfToken, IssuerUrl, Nonce, PkceCodeChallenge,
-    PkceCodeVerifier, RedirectUrl, Scope, TokenResponse,
+    AuthorizationCode, ClaimsVerificationError, ClientId, ClientSecret, CsrfToken, IssuerUrl,
+    Nonce, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, Scope, TokenResponse,
 };
 use tracing::{info, warn};
 
@@ -48,7 +49,7 @@ pub const LOGOUT_PATH: &str = "/auth/oidc/logout";
 const BINDING_COOKIE: &str = "bd_oidc";
 /// How long the user has to finish signing in at the provider.
 const PENDING_TTL: Duration = Duration::from_secs(600);
-/// Logins in flight at most (the oldest give way).
+/// Logins in flight at most (the oldest of whoever started the most give way).
 const MAX_PENDING: usize = 1000;
 /// How long a discovery document and its keys are reused.
 const PROVIDER_TTL: Duration = Duration::from_secs(600);
@@ -74,7 +75,16 @@ struct Pending {
     return_to: String,
     redirect_uri: String,
     binding: String,
+    /// Who started it (`source_of`).
+    source: Option<IpAddr>,
     started: Instant,
+}
+
+/// Why an ID token was not accepted.
+enum Rejected {
+    /// Its signature does not match the keys known: they may have rotated.
+    Signature(String),
+    Other(String),
 }
 
 pub struct Oidc {
@@ -82,7 +92,9 @@ pub struct Oidc {
     auth: Arc<Auth>,
     public_url: String,
     http: reqwest::Client,
-    provider: tokio::sync::Mutex<Option<Arc<Provider>>>,
+    provider: Mutex<Option<Arc<Provider>>>,
+    /// Held while the provider is asked, one at a time; with the last failure.
+    refresh: tokio::sync::Mutex<Option<(Instant, String)>>,
     pending: Mutex<HashMap<String, Pending>>,
 }
 
@@ -131,7 +143,8 @@ impl Oidc {
             auth,
             public_url,
             http,
-            provider: tokio::sync::Mutex::new(None),
+            provider: Mutex::new(None),
+            refresh: tokio::sync::Mutex::default(),
             pending: Mutex::new(HashMap::new()),
         })
     }
@@ -170,26 +183,50 @@ impl Oidc {
 
     /// The provider's metadata and keys, rediscovered when older than `PROVIDER_TTL`
     /// (or when `force` and older than 30 s, after a failed verification: key rotation).
+    /// While one request asks a slow provider, the others use what is known, if
+    /// anything, or share its result.
     async fn provider(&self, force: bool) -> Result<Arc<Provider>, String> {
-        let mut slot = self.provider.lock().await;
-        if let Some(p) = slot.as_ref() {
+        let asked = Instant::now();
+        let known = || self.provider.lock().ok().and_then(|p| p.clone());
+        let current = |p: &Arc<Provider>| {
             let age = p.fetched.elapsed();
-            if age < PROVIDER_TTL && !(force && age > Duration::from_secs(30)) {
-                return Ok(p.clone());
-            }
+            age < PROVIDER_TTL && !(force && age > Duration::from_secs(30))
+        };
+        let old = known();
+        if let Some(p) = old.as_ref().filter(|p| current(p)) {
+            return Ok(p.clone());
         }
+        let mut failed = match (self.refresh.try_lock(), old) {
+            (Ok(turn), _) => turn,
+            (Err(_), Some(p)) if !force => return Ok(p),
+            (Err(_), _) => self.refresh.lock().await,
+        };
+        // Somebody else may have asked while this one waited.
+        if let Some(p) = known().filter(current) {
+            return Ok(p);
+        }
+        if let Some((_, e)) = failed.as_ref().filter(|(at, _)| *at >= asked) {
+            return Err(e.clone());
+        }
+        let result = self.discover().await;
+        match &result {
+            Ok(p) => *self.provider.lock().map_err(|e| e.to_string())? = Some(p.clone()),
+            Err(e) => *failed = Some((Instant::now(), e.clone())),
+        }
+        result
+    }
+
+    async fn discover(&self) -> Result<Arc<Provider>, String> {
         let issuer = IssuerUrl::new(self.cfg.issuer_url.clone()).map_err(|e| e.to_string())?;
         let metadata = CoreProviderMetadata::discover_async(issuer, &self.http)
             .await
             .map_err(|e| format!("OIDC discovery failed: {e}"))?;
         let end_session_endpoint = self.end_session_endpoint().await;
-        let p = Arc::new(Provider {
+        Ok(Arc::new(Provider {
             metadata,
             end_session_endpoint,
             fetched: Instant::now(),
-        });
-        *slot = Some(p.clone());
-        Ok(p)
+        }))
     }
 
     /// `end_session_endpoint` of the discovery document, which the typed
@@ -210,6 +247,7 @@ impl Oidc {
         &self,
         redirect_uri: &str,
         return_to: String,
+        source: Option<IpAddr>,
     ) -> Result<(String, String), String> {
         let provider = self.provider(false).await?;
         let client = client!(self, provider, redirect_uri);
@@ -231,13 +269,7 @@ impl Oidc {
         let mut pending = self.pending.lock().map_err(|e| e.to_string())?;
         pending.retain(|_, p| p.started.elapsed() < PENDING_TTL);
         if pending.len() >= MAX_PENDING {
-            if let Some(oldest) = pending
-                .iter()
-                .min_by_key(|(_, p)| p.started)
-                .map(|(k, _)| k.clone())
-            {
-                pending.remove(&oldest);
-            }
+            make_room(&mut pending);
         }
         pending.insert(
             state.secret().clone(),
@@ -247,6 +279,7 @@ impl Oidc {
                 return_to,
                 redirect_uri: redirect_uri.to_string(),
                 binding: binding.clone(),
+                source,
                 started: Instant::now(),
             },
         );
@@ -260,12 +293,32 @@ impl Oidc {
     }
 
     /// Exchanges the code and verifies the ID token: the groups of the user.
-    async fn finish(
+    async fn finish(&self, pending: &Pending, code: &str) -> Result<(String, Vec<String>), String> {
+        let provider = self.provider(false).await?;
+        let id_token = self.exchange(&provider, pending, code).await?;
+        match self.verify(&provider, pending, &id_token) {
+            Ok(user) => Ok(user),
+            Err(Rejected::Other(e)) => Err(e),
+            // The keys may have rotated: look again once. The code is used up by now,
+            // only the token is checked again.
+            Err(Rejected::Signature(first)) => {
+                let provider = self.provider(true).await.map_err(|e| {
+                    warn!("OIDC keys could not be fetched again: {e}");
+                    first
+                })?;
+                self.verify(&provider, pending, &id_token)
+                    .map_err(|(Rejected::Signature(e) | Rejected::Other(e))| e)
+            }
+        }
+    }
+
+    /// The ID token for a code, which works once.
+    async fn exchange(
         &self,
         provider: &Provider,
         pending: &Pending,
         code: &str,
-    ) -> Result<(String, Vec<String>), String> {
+    ) -> Result<CoreIdToken, String> {
         let client = client!(self, provider, pending.redirect_uri);
         let verifier = PkceCodeVerifier::new(pending.verifier.secret().clone());
         let response = client
@@ -275,10 +328,35 @@ impl Oidc {
             .request_async(&self.http)
             .await
             .map_err(|e| format!("token request failed: {e}"))?;
-        let id_token = response.id_token().ok_or("the provider sent no ID token")?;
+        response
+            .id_token()
+            .cloned()
+            .ok_or_else(|| "the provider sent no ID token".into())
+    }
+
+    /// The subject and groups of an ID token, once verified.
+    fn verify(
+        &self,
+        provider: &Provider,
+        pending: &Pending,
+        id_token: &CoreIdToken,
+    ) -> Result<(String, Vec<String>), Rejected> {
+        let client = CoreClient::from_provider_metadata(
+            provider.metadata.clone(),
+            ClientId::new(self.cfg.client_id.clone()),
+            Some(ClientSecret::new(self.cfg.client_secret.clone())),
+        );
         let claims = id_token
             .claims(&client.id_token_verifier(), &pending.nonce)
-            .map_err(|e| format!("ID token rejected: {e}"))?;
+            .map_err(|e| {
+                let message = format!("ID token rejected: {e}");
+                match e {
+                    ClaimsVerificationError::SignatureVerification(_) => {
+                        Rejected::Signature(message)
+                    }
+                    _ => Rejected::Other(message),
+                }
+            })?;
         let subject = claims.subject().as_str().to_string();
         // Verified above; the groups are an additional claim.
         let groups = serde_json::to_value(id_token)
@@ -311,7 +389,10 @@ async fn login(
             "This host is not allowed to sign in.",
         );
     };
-    match oidc.begin(&redirect_uri, return_to).await {
+    match oidc
+        .begin(&redirect_uri, return_to, source_of(&headers))
+        .await
+    {
         Ok((url, binding)) => {
             let cookie = format!(
                 "{BINDING_COOKIE}={binding}; Max-Age={}; Path={CALLBACK_PATH}; HttpOnly; SameSite=Lax{}",
@@ -360,17 +441,7 @@ async fn callback(
     let Some(code) = query.get("code") else {
         return invalid();
     };
-    let mut result = match oidc.provider(false).await {
-        Ok(p) => oidc.finish(&p, &pending, code).await,
-        Err(e) => Err(e),
-    };
-    if result.is_err() {
-        // Keys may have rotated: look again once.
-        if let Ok(p) = oidc.provider(true).await {
-            result = oidc.finish(&p, &pending, code).await;
-        }
-    }
-    let (subject, groups) = match result {
+    let (subject, groups) = match oidc.finish(&pending, code).await {
         Ok(ok) => ok,
         Err(e) => {
             warn!("OIDC sign-in failed: {e}");
@@ -446,6 +517,31 @@ async fn logout(State(oidc): State<Arc<Oidc>>, headers: HeaderMap) -> Response {
 }
 
 // ------------------------------------------------------------------ helpers
+
+/// Where a login comes from: the client's address, for IPv6 its /64 (one client
+/// has all of it).
+fn source_of(headers: &HeaderMap) -> Option<IpAddr> {
+    crate::clients::remote_addr(headers).map(|ip| match ip.to_canonical() {
+        IpAddr::V6(v6) => Ipv6Addr::from_bits(v6.to_bits() & !u128::from(u64::MAX)).into(),
+        v4 => v4,
+    })
+}
+
+/// Drops the oldest login of whoever has the most in flight, so nobody can push
+/// other people's logins out by starting many.
+fn make_room(pending: &mut HashMap<String, Pending>) {
+    let mut started: HashMap<Option<IpAddr>, usize> = HashMap::new();
+    for p in pending.values() {
+        *started.entry(p.source).or_default() += 1;
+    }
+    let victim = pending
+        .iter()
+        .max_by_key(|(_, p)| (started[&p.source], std::cmp::Reverse(p.started)))
+        .map(|(state, _)| state.clone());
+    if let Some(state) = victim {
+        pending.remove(&state);
+    }
+}
 
 fn redirect<const N: usize>(status: StatusCode, to: &str, cookies: [String; N]) -> Response {
     let mut res = (
@@ -808,6 +904,50 @@ mod tests {
     }
 
     #[test]
+    fn many_logins_from_one_place_do_not_push_out_others() {
+        let from = |addr: &str| {
+            let mut h = HeaderMap::new();
+            h.insert("x-real-ip", addr.parse().unwrap());
+            source_of(&h)
+        };
+        assert_eq!(from("2001:db8::1"), from("2001:db8::ffff:0:0:1"));
+        assert_ne!(from("2001:db8::1"), from("2001:db8:0:1::1"));
+        assert_ne!(from("192.0.2.1"), from("192.0.2.2"));
+        let t0 = Instant::now();
+        let mut pending = HashMap::new();
+        let mut add = |state: &str, source, at| {
+            pending.insert(
+                state.to_string(),
+                Pending {
+                    nonce: Nonce::new("n".into()),
+                    verifier: PkceCodeVerifier::new("v".into()),
+                    return_to: "/".into(),
+                    redirect_uri: String::new(),
+                    binding: String::new(),
+                    source,
+                    started: t0 + Duration::from_secs(at),
+                },
+            );
+        };
+        add("user", from("192.0.2.1"), 0);
+        for i in 1..=3 {
+            add(&format!("flood{i}"), from("192.0.2.2"), i);
+        }
+        let left = |pending: &HashMap<String, Pending>| {
+            let mut left: Vec<_> = pending.keys().cloned().collect();
+            left.sort();
+            left.join(" ")
+        };
+        make_room(&mut pending);
+        assert_eq!(left(&pending), "flood2 flood3 user");
+        make_room(&mut pending);
+        assert_eq!(left(&pending), "flood3 user");
+        // Equal shares: the oldest.
+        make_room(&mut pending);
+        assert_eq!(left(&pending), "flood3");
+    }
+
+    #[test]
     fn config_is_validated() {
         let auth = |secret: Option<&str>| {
             Arc::new(Auth::new(
@@ -898,14 +1038,14 @@ mod flow {
     struct Fake {
         issuer: String,
         alg: Alg,
-        key: Key,
+        key: Mutex<Key>,
         codes: Mutex<HashMap<String, Issued>>,
         counter: AtomicU32,
     }
 
     impl Fake {
         fn sign(&self, input: &str) -> Vec<u8> {
-            match &self.key {
+            match &*self.key.lock().unwrap() {
                 Key::Es(k) => {
                     use p256::ecdsa::signature::Signer;
                     let sig: p256::ecdsa::Signature = k.sign(input.as_bytes());
@@ -935,7 +1075,7 @@ mod flow {
         }
 
         fn jwks(&self) -> Value {
-            match &self.key {
+            match &*self.key.lock().unwrap() {
                 Key::Es(k) => {
                     let point = k.verifying_key().to_sec1_point(false);
                     let bytes = point.as_ref();
@@ -1002,7 +1142,7 @@ mod flow {
         let fake = Arc::new(Fake {
             issuer: issuer.clone(),
             alg,
-            key,
+            key: Mutex::new(key),
             codes: Mutex::new(HashMap::new()),
             counter: AtomicU32::new(0),
         });
@@ -1107,6 +1247,7 @@ mod flow {
         fake: Arc<Fake>,
         app: String,
         auth: Arc<Auth>,
+        oidc: Arc<Oidc>,
         http: reqwest::Client,
     }
 
@@ -1148,7 +1289,8 @@ mod flow {
             format!("https://{PUBLIC_HOST}"),
         )
         .unwrap();
-        let app = serve(Arc::new(oidc).router()).await;
+        let oidc = Arc::new(oidc);
+        let app = serve(oidc.router()).await;
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -1157,11 +1299,23 @@ mod flow {
             fake,
             app,
             auth,
+            oidc,
             http,
         }
     }
 
     impl Harness {
+        /// As if the provider had been asked `age` ago.
+        fn age_provider(&self, age: Duration) {
+            let mut slot = self.oidc.provider.lock().unwrap();
+            let p = slot.as_ref().expect("asked before");
+            *slot = Some(Arc::new(Provider {
+                metadata: p.metadata.clone(),
+                end_session_endpoint: p.end_session_endpoint.clone(),
+                fetched: Instant::now().checked_sub(age).unwrap(),
+            }));
+        }
+
         async fn get(&self, host: &str, path: &str, cookie: Option<&str>) -> Reply {
             let mut req = self
                 .http
@@ -1227,6 +1381,43 @@ mod flow {
         let h = harness(Alg::Es256, &["admins"]).await;
         let r = h.sign_in(Mode::ok()).await;
         h.assert_signed_in(&r);
+    }
+
+    #[tokio::test]
+    async fn the_first_sign_in_after_a_key_rotation_succeeds() {
+        use p256::elliptic_curve::Generate as _;
+        let h = harness(Alg::Es256, &["admins"]).await;
+        h.assert_signed_in(&h.sign_in(Mode::ok()).await);
+        *h.fake.key.lock().unwrap() = Key::Es(p256::ecdsa::SigningKey::generate());
+        h.age_provider(Duration::from_secs(31));
+        // The provider takes each code once (`token`).
+        h.assert_signed_in(&h.sign_in(Mode::ok()).await);
+    }
+
+    #[tokio::test]
+    async fn logins_do_not_queue_behind_a_slow_provider() {
+        let h = harness(Alg::Es256, &["admins"]).await;
+        h.start("/").await;
+        h.age_provider(PROVIDER_TTL);
+        // Somebody is asking the provider, which does not answer.
+        let asking = h.oidc.refresh.lock().await;
+        tokio::time::timeout(Duration::from_secs(5), h.start("/"))
+            .await
+            .expect("uses what is known");
+        // Nothing known: they wait, and share the failure.
+        *h.oidc.provider.lock().unwrap() = None;
+        let waiting = {
+            let oidc = h.oidc.clone();
+            tokio::spawn(async move { oidc.provider(false).await.err() })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!waiting.is_finished());
+        let mut asking = asking;
+        *asking = Some((Instant::now(), "down".into()));
+        drop(asking);
+        assert_eq!(waiting.await.unwrap().as_deref(), Some("down"));
+        // An old failure does not count.
+        assert!(h.oidc.provider(false).await.is_ok());
     }
 
     #[tokio::test]
