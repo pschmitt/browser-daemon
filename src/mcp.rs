@@ -346,6 +346,8 @@ struct State {
     topic: std::sync::Mutex<Option<String>>,
     /// The topic reached a connected browser (else it is applied after the next tool call).
     topic_applied: AtomicBool,
+    /// A pending topic is being applied in the background.
+    topic_posting: AtomicBool,
     /// Public links made here: (share id, node name, node address).
     shares: std::sync::Mutex<Vec<(String, String, String)>>,
     version: Mutex<String>,
@@ -421,6 +423,7 @@ pub async fn run(args: McpArgs) -> R<()> {
         conversation: conversation_id(|k| std::env::var(k).ok()),
         topic: std::sync::Mutex::new(None),
         topic_applied: AtomicBool::new(false),
+        topic_posting: AtomicBool::new(false),
         shares: std::sync::Mutex::new(Vec::new()),
         version: Mutex::new("2025-06-18".into()),
         client_name: Mutex::new(String::new()),
@@ -1274,7 +1277,7 @@ impl State {
             .await;
     }
 
-    async fn tools_call(&self, params: Value) -> Rpc {
+    async fn tools_call(self: &Arc<Self>, params: Value) -> Rpc {
         let started = std::time::SystemTime::now() - Duration::from_secs(1);
         let mut result = self.tools_call_raw(params).await;
         if let Ok(Some(content)) = result
@@ -1298,7 +1301,7 @@ impl State {
         result
     }
 
-    async fn tools_call_raw(&self, params: Value) -> Rpc {
+    async fn tools_call_raw(self: &Arc<Self>, params: Value) -> Rpc {
         let name = params
             .get("name")
             .and_then(Value::as_str)
@@ -1456,7 +1459,7 @@ impl State {
                         ))
                     }
                 };
-                self.apply_pending_topic(&child).await;
+                self.apply_pending_topic(&child);
                 // Both agents may select before either starts the profile. Check
                 // once more after connecting; this never blocks the operation.
                 let after = if first {
@@ -2212,6 +2215,9 @@ impl State {
         if let Some(body) = args["body"].as_str() {
             req = req.body(body.to_string());
         }
+        if is_cancelled() {
+            return Err("The call was cancelled: nothing sent".into());
+        }
         let res = req
             .send()
             .await
@@ -2229,23 +2235,22 @@ impl State {
             })
             .map(|(k, v)| format!("{k}: {}", v.to_str().unwrap_or("(binary)")))
             .collect();
-        let bytes = res
-            .bytes()
-            .await
-            .map_err(|e| format!("Reading the answer failed: {e}"))?;
         const LIMIT: usize = 64 * 1024;
-        let body = match std::str::from_utf8(&bytes[..bytes.len().min(LIMIT)]) {
+        let (bytes, size) = read_start(res, LIMIT)
+            .await
+            .map_err(|e| self.mask(&format!("Reading the answer failed: {e}")))?;
+        let body = match std::str::from_utf8(&bytes) {
             Ok(text) => text.to_string(),
             Err(e) if e.valid_up_to() > 0 => {
                 String::from_utf8_lossy(&bytes[..e.valid_up_to()]).into_owned()
             }
-            Err(_) => format!("({} bytes of binary data)", bytes.len()),
+            Err(_) => format!("({size} of binary data)"),
         };
         Ok(self.mask(&format!(
             "HTTP {status} from {final_url}\n{}\n\n{body}{}",
             headers.join("\n"),
-            if bytes.len() > LIMIT {
-                format!("\n… ({} bytes in all)", bytes.len())
+            if bytes.len() == LIMIT {
+                format!("\n… ({size} in all)")
             } else {
                 String::new()
             }
@@ -3094,6 +3099,26 @@ fn restart_note(target: &Target) -> String {
             "The browser they used may have closed with them: open your page again, and sign in again if needed."
         }
     )
+}
+
+/// The first `limit` bytes of an answer and its size in words. The rest is not
+/// read: it may be large, or never end.
+async fn read_start(
+    mut res: reqwest::Response,
+    limit: usize,
+) -> reqwest::Result<(Vec<u8>, String)> {
+    let length = res.content_length();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = res.chunk().await? {
+        bytes.extend_from_slice(&chunk);
+        if bytes.len() > limit {
+            bytes.truncate(limit);
+            let size = length.map_or(format!("more than {limit} bytes"), |n| format!("{n} bytes"));
+            return Ok((bytes, size));
+        }
+    }
+    let size = format!("{} bytes", bytes.len());
+    Ok((bytes, size))
 }
 
 // ------------------------------------------------------------ private files
@@ -4125,8 +4150,9 @@ impl State {
         }
     }
 
-    /// Applies a topic that was set before the browser connected, once it has.
-    async fn apply_pending_topic(&self, child: &Child) {
+    /// Applies a topic that was set before the browser connected, once it has. In the
+    /// background: a node that is slow to answer must not hold up the tool's result.
+    fn apply_pending_topic(self: &Arc<Self>, child: &Arc<Child>) {
         if self.topic_applied.load(Ordering::SeqCst) {
             return;
         }
@@ -4136,16 +4162,29 @@ impl State {
         ) else {
             return;
         };
-        let urls = [child.target.url.clone()];
-        let labelled = tokio::time::timeout(
-            Duration::from_secs(3),
-            self.post_topic(&urls, &conversation, &topic),
-        )
-        .await
-        .unwrap_or(0);
-        if labelled > 0 {
-            self.topic_applied.store(true, Ordering::SeqCst);
+        if self.topic_posting.swap(true, Ordering::SeqCst) {
+            return;
         }
+        let (state, child) = (self.clone(), child.clone());
+        tokio::spawn(async move {
+            let urls = [child.target.url.clone()];
+            let labelled = tokio::time::timeout(
+                Duration::from_secs(3),
+                state.post_topic(&urls, &conversation, &topic),
+            )
+            .await
+            .unwrap_or(0);
+            // Not when the browser or the topic changed meanwhile.
+            let slot = state.child.lock().await;
+            if labelled > 0
+                && slot.as_ref().is_some_and(|c| Arc::ptr_eq(c, &child))
+                && state.topic.lock().unwrap().as_ref() == Some(&topic)
+            {
+                state.topic_applied.store(true, Ordering::SeqCst);
+            }
+            drop(slot);
+            state.topic_posting.store(false, Ordering::SeqCst);
+        });
     }
 
     // ------------------------------------------- live link, recording
@@ -4975,6 +5014,7 @@ done
                 conversation: None,
                 topic: Default::default(),
                 topic_applied: AtomicBool::new(false),
+                topic_posting: AtomicBool::new(false),
                 shares: Default::default(),
                 version: Mutex::new("2025-06-18".into()),
                 client_name: Mutex::default(),
@@ -4990,10 +5030,14 @@ done
 
         /// Uses profile `work` on a node, as browser_use does.
         async fn with_profile() -> Self {
-            let fake = Self::new();
+            Self::new().on_profile("http://127.0.0.1:1").await
+        }
+
+        async fn on_profile(self, url: &str) -> Self {
+            let fake = self;
             let target = Target {
                 node: "n1".into(),
-                url: "http://127.0.0.1:1".into(),
+                url: url.into(),
                 ws_base: "ws://127.0.0.1:1".into(),
                 profile: Some("work".into()),
                 session_id: None,
@@ -5128,6 +5172,66 @@ done
         assert_eq!(kept.target.profile.as_deref(), Some("work"));
         std::fs::rename(fake.dir.path().join("away"), &cmd).unwrap();
         assert_eq!(fake.call("x").await["content"][0]["text"], "ok");
+    }
+
+    /// Answers one request with `head`, then `body`, then keeps the connection open.
+    async fn stalling_server(head: &'static str, body: Vec<u8>) -> String {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut [0; 4096]).await;
+            let _ = socket.write_all(head.as_bytes()).await;
+            let _ = socket.write_all(&body).await;
+            std::future::pending::<()>().await
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn only_the_start_of_an_answer_is_read() {
+        for (head, body, want, size) in [
+            ("HTTP/1.1 200 OK\r\n\r\n", 101, 100, "more than 100 bytes"),
+            (
+                "HTTP/1.1 200 OK\r\ncontent-length: 9000000\r\n\r\n",
+                101,
+                100,
+                "9000000 bytes",
+            ),
+            (
+                "HTTP/1.1 200 OK\r\ncontent-length: 40\r\n\r\n",
+                40,
+                40,
+                "40 bytes",
+            ),
+        ] {
+            let url = stalling_server(head, vec![b'a'; body]).await;
+            let res = reqwest::get(url).await.unwrap();
+            let (bytes, said) = tokio::time::timeout(Duration::from_secs(5), read_start(res, 100))
+                .await
+                .expect("does not wait for the rest")
+                .unwrap();
+            assert_eq!((bytes.len(), said.as_str()), (want, size));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pending_topic_does_not_hold_up_the_answer() {
+        let mut fake = Fake::new();
+        // A node that takes the request and never answers it.
+        let url = stalling_server("", vec![]).await;
+        Arc::get_mut(&mut fake.state).unwrap().conversation = Some("c1".into());
+        *fake.state.topic.lock().unwrap() = Some("made up".into());
+        let fake = fake.on_profile(&url).await;
+        // Without the first call's look at who else uses the profile.
+        let child = fake.state.child.lock().await.clone().unwrap();
+        child.used.store(true, Ordering::SeqCst);
+        let begun = std::time::Instant::now();
+        assert_eq!(fake.call("x").await["content"][0]["text"], "ok");
+        assert!(begun.elapsed() < Duration::from_secs(2));
+        assert!(fake.state.topic_posting.load(Ordering::SeqCst));
+        assert!(!fake.state.topic_applied.load(Ordering::SeqCst));
     }
 
     #[test]
