@@ -166,3 +166,7 @@ Set up via Home Assistant UI:
 - **URL**: The base URL where your Browser Daemon dashboard is reachable (for example, `https://browser-daemon.example`).
 - **Cluster Secret**: Optional. If omitted, the integration automatically negotiates session tokens.
 - **Verify SSL**: Enabled by default.
+
+The options (**Configure**) set the polling interval, and a default node and profile
+for `create_session` and `run`. The defaults apply when an action names no profile,
+node or session; an empty `profile` asks for a browser without one.

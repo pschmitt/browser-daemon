@@ -17,9 +17,10 @@ INTEGRATION = ROOT / "custom_components" / "browser_daemon"
 
 
 class Marker:
-    def __init__(self, key: str, group: str | None = None) -> None:
+    def __init__(self, key: str, group: str | None = None, **options: Any) -> None:
         self.key = key
         self.group = group
+        self.options = options
 
 
 class Schema:
@@ -102,7 +103,7 @@ def _install_home_assistant_stubs() -> None:
     voluptuous = ModuleType("voluptuous")
     voluptuous.Schema = Schema
     voluptuous.Required = lambda key: Marker(key)
-    voluptuous.Optional = lambda key, **kwargs: Marker(key)
+    voluptuous.Optional = lambda key, **kwargs: Marker(key, **kwargs)
     voluptuous.Exclusive = lambda key, group: Marker(key, group)
     voluptuous.In = lambda values: values
     voluptuous.All = lambda *values: values
@@ -833,3 +834,65 @@ def test_the_lists_behind_the_counters_are_not_recorded():
     }
     for cls in (sensor_platform.BrowserDaemonMeshSensor, sensor_platform.BrowserDaemonNodeSensor):
         assert given <= cls._unrecorded_attributes
+
+
+@pytest.mark.asyncio
+async def test_actions_that_name_no_browser_use_the_entrys_defaults(service_context):
+    hass, coordinator = service_context
+    coordinator.entry = SimpleNamespace(
+        options={"default_node": "far", "default_profile": "work"}
+    )
+    targets: list[Any] = []
+
+    async def create(**kwargs: Any) -> dict[str, Any]:
+        targets.append((kwargs["profile"], kwargs["node"]))
+        return {}
+
+    async def run(payload: dict[str, Any], *, node: str | None) -> dict[str, Any]:
+        targets.append((payload.get("profile"), node))
+        return {"ok": True}
+
+    async def refresh() -> None:
+        return None
+
+    coordinator.client.async_create_session = create
+    coordinator.client.async_run = run
+    coordinator.async_request_refresh = refresh
+    await services.async_setup_services(hass)
+    for service, extra in (
+        (constants.SERVICE_CREATE_SESSION, {}),
+        (constants.SERVICE_RUN, {"script": "x"}),
+    ):
+        handler = hass.services.registered[service]["handler"]
+        for data in ({}, {"profile": ""}, {"profile": "home"}, {"node": "near"}):
+            await handler(SimpleNamespace(data={**extra, **data}))
+    assert targets == [("work", "far"), (None, None), ("home", None), (None, "near")] * 2
+
+
+@pytest.mark.asyncio
+async def test_api_reaches_other_nodes_through_the_peer_route():
+    http = FakeHttpSession(FakeResponse(200, {}))
+    client = api.BrowserDaemonClient(http, "http://daemon.test", cluster_secret="secret")
+    await client.async_create_session(node="far")
+    await client.async_get_tabs(node="far")
+    assert [r["url"] for r in http.requests] == [
+        "http://daemon.test/api/peers/far/sessions",
+        "http://daemon.test/api/peers/far/json/list",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_options_can_be_saved_without_a_default_profile(config_flow):
+    coordinator = SimpleNamespace(data={"nodes": {"a": {}}, "profiles_by_name": {"work": {}}})
+    entry = SimpleNamespace(entry_id="entry", data={}, options={"default_node": "gone"})
+    flow = config_flow.BrowserDaemonOptionsFlowHandler(entry)
+    flow.hass = SimpleNamespace(data={constants.DOMAIN: {"entry": coordinator}})
+
+    form = await flow.async_step_init()
+    fields = {marker.key: (marker, rule) for marker, rule in form["data_schema"].fields.items()}
+    node, profile = fields["default_node"], fields["default_profile"]
+    # A saved node that is offline stays a choice; nothing is filled in for the user.
+    assert node[1] == ["a", "gone"]
+    assert node[0].options == {"description": {"suggested_value": "gone"}}
+    assert profile[1] == ["work"]
+    assert profile[0].options == {"description": {"suggested_value": None}}

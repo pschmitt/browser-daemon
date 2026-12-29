@@ -211,21 +211,19 @@ class BrowserDaemonOptionsFlowHandler(config_entries.OptionsFlowWithConfigEntry)
             ): vol.All(vol.Coerce(int), vol.Range(min=5, max=300)),
         }
 
-        if node_choices:
-            schema_dict[
-                vol.Optional(
-                    CONF_DEFAULT_NODE,
-                    default=self.options.get(CONF_DEFAULT_NODE, node_choices[0]),
-                )
-            ] = vol.In(node_choices)
-
-        if profile_choices:
-            schema_dict[
-                vol.Optional(
-                    CONF_DEFAULT_PROFILE,
-                    default=self.options.get(CONF_DEFAULT_PROFILE),
-                )
-            ] = vol.In(profile_choices)
+        # Suggested, not defaults: a default comes back when the field is cleared, and
+        # "no profile" is not one of the choices.
+        for key, choices in (
+            (CONF_DEFAULT_NODE, node_choices),
+            (CONF_DEFAULT_PROFILE, profile_choices),
+        ):
+            saved = self.options.get(key)
+            if saved and saved not in choices:
+                choices.append(saved)
+            if choices:
+                schema_dict[
+                    vol.Optional(key, description={"suggested_value": saved})
+                ] = vol.In(choices)
 
         return self.async_show_form(
             step_id="init",

@@ -77,7 +77,8 @@ class BrowserDaemonClient:
         clean_path = path.lstrip("/")
         if not node or node == self._local_node_name:
             return f"/{clean_path}"
-        return f"/api/peers/{quote(node)}/{clean_path}"
+        # The peer route adds the peer's own `/api`.
+        return f"/api/peers/{quote(node)}/{clean_path.removeprefix('api/')}"
 
     async def _async_ensure_token(self) -> str | None:
         """Ensure a valid bd_auth token is available if cluster_secret is not used."""

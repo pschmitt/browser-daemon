@@ -27,6 +27,8 @@ from .const import (
     ATTR_TAB_ID,
     ATTR_URL,
     ATTR_URLS,
+    CONF_DEFAULT_NODE,
+    CONF_DEFAULT_PROFILE,
     DOMAIN,
     SERVICE_CLEAR_PROFILE,
     SERVICE_CLOSE_TAB,
@@ -60,6 +62,20 @@ def _get_coordinator(
     return None
 
 
+def _browser_target(
+    coordinator: BrowserDaemonCoordinator, data: dict[str, Any]
+) -> tuple[str | None, str | None]:
+    """The profile and node an action opens a browser in.
+
+    The entry's defaults apply only to an action that names no profile, node or
+    session; an empty profile asks for a browser without one.
+    """
+    if any(key in data for key in (ATTR_PROFILE, ATTR_NODE, ATTR_SESSION_ID)):
+        return data.get(ATTR_PROFILE) or None, data.get(ATTR_NODE)
+    options = coordinator.entry.options
+    return options.get(CONF_DEFAULT_PROFILE), options.get(CONF_DEFAULT_NODE)
+
+
 async def async_setup_services(hass: HomeAssistant) -> None:
     """Register Browser Daemon actions/services."""
 
@@ -69,10 +85,11 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             _LOGGER.error("No Browser Daemon coordinator found")
             return {"error": "no_coordinator"}
 
+        profile, node = _browser_target(coordinator, call.data)
         session = await coordinator.client.async_create_session(
-            profile=call.data.get(ATTR_PROFILE),
+            profile=profile,
             engine=call.data.get(ATTR_ENGINE),
-            node=call.data.get(ATTR_NODE),
+            node=node,
             name=call.data.get(ATTR_NAME),
             screen=call.data.get(ATTR_SCREEN),
             idle_timeout_minutes=call.data.get(ATTR_IDLE_TIMEOUT),
@@ -172,12 +189,13 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             raise HomeAssistantError("No Browser Daemon entry is set up")
         if ("script" in call.data) == ("steps" in call.data):
             raise HomeAssistantError("Give a script or steps")
+        profile, node = _browser_target(coordinator, call.data)
         payload = {
             "script": call.data.get("script"),
             "steps": call.data.get("steps"),
             # Values for the script and `value_arg` of steps: never logged.
             "args": call.data.get("args"),
-            "profile": call.data.get(ATTR_PROFILE),
+            "profile": profile,
             "session_id": call.data.get(ATTR_SESSION_ID),
             "tab": call.data.get("tab"),
             "url": call.data.get(ATTR_URL),
@@ -192,7 +210,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         try:
             answer = await coordinator.client.async_run(
                 {k: v for k, v in payload.items() if v is not None},
-                node=call.data.get(ATTR_NODE),
+                node=node,
             )
         except BrowserDaemonError as err:
             raise HomeAssistantError(str(err)) from err
