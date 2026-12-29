@@ -177,10 +177,10 @@ class BrowserDaemonConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         config_entry: config_entries.ConfigEntry,
     ) -> config_entries.OptionsFlow:
         """Create options flow handler."""
-        return BrowserDaemonOptionsFlowHandler(config_entry)
+        return BrowserDaemonOptionsFlowHandler()
 
 
-class BrowserDaemonOptionsFlowHandler(config_entries.OptionsFlowWithConfigEntry):
+class BrowserDaemonOptionsFlowHandler(config_entries.OptionsFlow):
     """Handle options flow for Browser Daemon."""
 
     async def async_step_init(
@@ -202,7 +202,7 @@ class BrowserDaemonOptionsFlowHandler(config_entries.OptionsFlowWithConfigEntry)
         schema_dict: dict[Any, Any] = {
             vol.Optional(
                 CONF_POLL_INTERVAL,
-                default=self.options.get(
+                default=self.config_entry.options.get(
                     CONF_POLL_INTERVAL,
                     self.config_entry.data.get(
                         CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL
@@ -217,7 +217,7 @@ class BrowserDaemonOptionsFlowHandler(config_entries.OptionsFlowWithConfigEntry)
             (CONF_DEFAULT_NODE, node_choices),
             (CONF_DEFAULT_PROFILE, profile_choices),
         ):
-            saved = self.options.get(key)
+            saved = self.config_entry.options.get(key)
             if saved and saved not in choices:
                 choices.append(saved)
             if choices:
