@@ -1122,11 +1122,21 @@ pub(crate) async fn api_clear_profile(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     state.check_auth(&headers)?;
+    let (force, backup) = (params.force.unwrap_or(false), params.backup.unwrap_or(true));
+    detached(clear_profile(state, key, force, backup)).await
+}
+
+async fn clear_profile(
+    state: AppState,
+    key: String,
+    force: bool,
+    backup: bool,
+) -> Result<Json<ProfileInfo>, ApiError> {
     let profile = lookup_profile(&state, &key).await?;
     let _lock = state.profile_locks.lock(profile.meta.id).await;
-    release_profile(&state, &profile, params.force.unwrap_or(false), "clear").await?;
+    release_profile(&state, &profile, force, "clear").await?;
     // A safety net: clearing cannot be undone otherwise.
-    if params.backup.unwrap_or(true) {
+    if backup {
         auto_backup(&state, &profile, "pre-clear").await?;
     }
 

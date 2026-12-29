@@ -12,6 +12,7 @@ use tokio::process::Command;
 use tracing::{info, warn};
 use uuid::Uuid;
 
+use crate::profile_transfer::StagingDir;
 use crate::recorder::{self, RecorderConfig, RecordingFrame};
 
 /// One export at a time: encoding takes the node's cores.
@@ -124,12 +125,16 @@ pub async fn export_webm(
     let started = Instant::now();
     let rec_dir = config.recordings_dir.join(id.to_string());
     let work = rec_dir.join(format!("{WORK_PREFIX}{}", Uuid::new_v4()));
+    // Removed also when the client leaves halfway: nobody wants the video then, and
+    // ffmpeg ends with the request.
+    let mut leftovers = StagingDir::new(work.clone());
     crate::persist::private_dir(&work)
         .await
         .map_err(|e| format!("No room to work: {e}"))?;
     let result = encode(&ffmpeg, &meta, id, &rec_dir, &work, concise).await;
     // Off the async workers' hands: thousands of frame files.
     let _ = tokio::fs::remove_dir_all(&work).await;
+    leftovers.disarm();
     let (file, size, frames, with_audio) = result?;
     info!(recording_id = %id, frames, concise, audio = with_audio, size, took_ms = started.elapsed().as_millis() as u64, "Exported recording as WebM");
     let date = meta.started_at_secs;
@@ -353,5 +358,55 @@ mod tests {
         j.extend([0u8; 12]);
         assert_eq!(jpeg_size(&j), Some((800, 600)));
         assert_eq!(jpeg_size(b"not a jpeg"), None);
+    }
+
+    #[tokio::test]
+    async fn an_export_nobody_waits_for_leaves_nothing_behind() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let id = Uuid::new_v4();
+        let dir = root.path().join(id.to_string());
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("frames.jsonl"), "{\"t\":0,\"data\":\"AAAA\"}\n").unwrap();
+        // An encoder that never ends.
+        let encoder = root.path().join("encoder");
+        std::fs::write(&encoder, "#!/bin/sh\nexec sleep 60\n").unwrap();
+        std::fs::set_permissions(&encoder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config = RecorderConfig {
+            enabled: true,
+            recordings_dir: root.path().to_path_buf(),
+            max_storage_bytes: u64::MAX,
+            max_age_secs: u64::MAX,
+            max_count: 100,
+            audio: false,
+            ffmpeg: Some(encoder),
+        };
+        let work_dirs = || {
+            let entries = std::fs::read_dir(&dir).unwrap().flatten();
+            entries
+                .filter(|e| e.file_name().to_string_lossy().starts_with(WORK_PREFIX))
+                .count()
+        };
+        // The metadata is rebuilt from the frames.
+        let export = tokio::spawn(async move { export_webm(&config, id, false).await.map(|_| ()) });
+        for _ in 0..100 {
+            if work_dirs() == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(work_dirs(), 1);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!export.is_finished());
+        export.abort();
+        assert!(export.await.unwrap_err().is_cancelled());
+        for _ in 0..100 {
+            if work_dirs() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(work_dirs(), 0);
+        assert!(recorder::mark_busy(&[id]).is_some(), "free again");
     }
 }

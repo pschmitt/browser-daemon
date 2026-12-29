@@ -304,10 +304,14 @@ pub(crate) async fn api_merge_recordings(
     Json(req): Json<MergeRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     state.check_auth(&headers)?;
-    let meta = recorder::merge_recordings(&state.recorder_config, &req.ids, req.delete)
-        .await
-        .map_err(|e| api_error(StatusCode::BAD_REQUEST, e))?;
-    Ok(Json(meta))
+    // Finished also when the client leaves: half a merge would stay on the disk.
+    api::detached(async move {
+        recorder::merge_recordings(&state.recorder_config, &req.ids, req.delete)
+            .await
+            .map(Json)
+            .map_err(|e| api_error(StatusCode::BAD_REQUEST, e))
+    })
+    .await
 }
 
 pub(crate) async fn api_vacuum_recordings(

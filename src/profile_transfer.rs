@@ -312,6 +312,15 @@ pub(crate) async fn api_transfer_profile(
     Json(req): Json<TransferProfileRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     state.check_auth(&headers)?;
+    // A client that leaves must not leave the profile on both nodes.
+    detached(transfer_profile(state, key, req)).await
+}
+
+async fn transfer_profile(
+    state: AppState,
+    key: String,
+    req: TransferProfileRequest,
+) -> Result<Json<serde_json::Value>, ApiError> {
     let source = lookup_profile(&state, &key).await?;
 
     let target_node = req.target_node.trim();

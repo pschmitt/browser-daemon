@@ -125,6 +125,8 @@ fn tar_program() -> PathBuf {
 async fn run_tar(args: &[&std::ffi::OsStr]) -> Result<(), String> {
     let out = tokio::process::Command::new(tar_program())
         .args(args)
+        // It must not go on without the lock its caller holds.
+        .kill_on_drop(true)
         .output()
         .await
         .map_err(|e| format!("failed to run tar: {e}"))?;
