@@ -154,7 +154,7 @@ pub async fn extension(args: ExtensionArgs) -> R<()> {
                         if expires == 0 {
                             "never".into()
                         } else {
-                            ago(expires)
+                            until(expires, now_secs())
                         },
                         text("id"),
                     ]
@@ -850,12 +850,22 @@ fn duration(secs: u64) -> String {
     }
 }
 
-fn ago(epoch: u64) -> String {
-    let now = SystemTime::now()
+fn now_secs() -> u64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs();
-    format!("{} ago", duration(now.saturating_sub(epoch)))
+        .as_secs()
+}
+
+fn ago(epoch: u64) -> String {
+    format!("{} ago", duration(now_secs().saturating_sub(epoch)))
+}
+
+fn until(epoch: u64, now: u64) -> String {
+    match epoch.checked_sub(now) {
+        Some(left) if left > 0 => format!("in {}", duration(left)),
+        _ => "expired".into(),
+    }
 }
 
 fn short(id: impl ToString) -> String {
@@ -3038,6 +3048,13 @@ pub fn completions(shell: clap_complete::Shell) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_expiry_is_ahead_or_past() {
+        assert_eq!(super::until(1_090, 1_000), "in 1m30s");
+        assert_eq!(super::until(1_000, 1_000), "expired");
+        assert_eq!(super::until(900, 1_000), "expired");
+    }
+
     #[test]
     fn a_download_is_found_by_id_name_or_id_start() {
         let list = vec![

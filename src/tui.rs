@@ -712,7 +712,8 @@ impl App {
             }
             Msg::Live(live) => self.live = live,
             Msg::Shot(id, shot) => {
-                if let Some(img) = shot {
+                // Not for a session that ended meanwhile.
+                if let Some(img) = shot.filter(|_| self.shot_asked.contains_key(&id)) {
                     self.shots.insert(id, picture::Picture::new(img));
                 }
             }
@@ -777,6 +778,13 @@ impl App {
     fn set_overview(&mut self, ov: MeshOverview) {
         // The selection stays on its item when rows come and go.
         let keep: Vec<Option<String>> = TABS.iter().map(|t| self.selected_key(*t)).collect();
+        let live: std::collections::HashSet<String> = ov
+            .sessions
+            .iter()
+            .map(|s| s.session.id.to_string())
+            .collect();
+        self.shots.retain(|id, _| live.contains(id));
+        self.shot_asked.retain(|id, _| live.contains(id));
         self.ov = Some(ov);
         for (t, key) in TABS.iter().zip(keep) {
             self.reselect(*t, key);
@@ -2580,8 +2588,10 @@ impl App {
                 if let Some(b) = flag(v(7)) {
                     body["adblock"] = json!(b);
                 }
-                if let Ok(m) = v(8).parse::<u64>() {
-                    body["idle_timeout_minutes"] = json!(m);
+                match idle_minutes(&v(8)) {
+                    Ok(Some(m)) => body["idle_timeout_minutes"] = json!(m),
+                    Ok(None) => {}
+                    Err(e) => return Action::Say(e),
                 }
                 if v(9) == "false" {
                     body["default_tabs"] = json!(false);
@@ -2907,6 +2917,17 @@ fn rename_session(s: &MeshSession) -> Action {
             .body(json!({ "name": INPUT })),
         ),
     )
+}
+
+/// The form's idle time: empty leaves it to the daemon.
+fn idle_minutes(text: &str) -> Result<Option<u64>, String> {
+    match text.trim() {
+        "" => Ok(None),
+        t => t
+            .parse()
+            .map(Some)
+            .map_err(|_| format!("Not a number of minutes: {t}")),
+    }
 }
 
 fn idle_timeout(s: &MeshSession) -> Action {
@@ -3893,5 +3914,19 @@ mod open_player_tests {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         panic!("the file is still there");
+    }
+}
+
+#[cfg(test)]
+mod form_tests {
+    use super::idle_minutes;
+
+    #[test]
+    fn an_idle_time_is_a_number_or_nothing() {
+        assert_eq!(idle_minutes(" "), Ok(None));
+        assert_eq!(idle_minutes("0"), Ok(Some(0)));
+        assert_eq!(idle_minutes(" 15 "), Ok(Some(15)));
+        assert!(idle_minutes("15m").is_err());
+        assert!(idle_minutes("-1").is_err());
     }
 }
