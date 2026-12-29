@@ -350,26 +350,38 @@ impl AppState {
             browser: Arc::new(Mutex::new(Some(browser))),
         };
 
-        {
-            let mut guard = self.sessions.write().await;
-            guard.insert(session.id, session.clone());
-        }
-        labels::inherit_from_profile(self, &session).await;
-        crate::downloads::watch(self.clone(), &session);
-        self.hook_passkeys(&session);
-        // In the map: the reservation is no longer needed.
-        drop(reservation);
-
         // The request's choice, then the profile's, then the node's.
-        if record
+        let record = record
             .or(profile_record)
-            .unwrap_or(self.recorder_config.enabled)
-        {
-            self.start_recording(&session, None).await;
-        }
-        self.persist_session(&session).await;
+            .unwrap_or(self.recorder_config.enabled);
+        // A task of its own: a client that hangs up drops its request's future, and a
+        // session in the map must not be left without the rest of its setup.
+        let state = self.clone();
+        tokio::spawn(async move {
+            {
+                let mut guard = state.sessions.write().await;
+                guard.insert(session.id, session.clone());
+            }
+            labels::inherit_from_profile(&state, &session).await;
+            crate::downloads::watch(state.clone(), &session);
+            state.hook_passkeys(&session);
+            // In the map: the reservation is no longer needed.
+            drop(reservation);
 
-        Ok(session)
+            if record {
+                state.start_recording(&session, None).await;
+            }
+            state.persist_session(&session).await;
+            session
+        })
+        .await
+        .map_err(|e| {
+            error!(error = %e, "Setting up the session failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Setting up the session failed",
+            )
+        })
     }
 
     /// Puts the passkey hook on a Chromium session (agent_passkeys.rs): sites
