@@ -218,7 +218,7 @@ pub(crate) fn peer_target(method: &axum::http::Method, rest: &str) -> Option<Pee
         (
             "POST",
             ["sessions", _, "record" | "stop-record" | "pause-record" | "resume-record" | "record-audio"
-            | "idle-timeout" | "name" | "proxy" | "flight-recorder"],
+            | "idle-timeout" | "name" | "proxy" | "flight-recorder" | "vault"],
         ) => (false, Short),
         ("PATCH", ["settings"]) => (false, Short),
         ("POST", ["profiles"]) => (false, Long),
@@ -602,6 +602,7 @@ mod tests {
             let rest = format!("ephemeral/abc/proxy/{up}/{up}/{up}/run");
             assert!(target(Method::POST, &rest).is_none(), "{rest:?}");
         }
+        assert!(target(Method::POST, "sessions/abc/vault").is_some());
         let t = target(Method::GET, "profiles/Work").unwrap();
         assert_eq!(t.segments, ["profiles", "Work"]);
         assert!(!t.devtools);
