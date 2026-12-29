@@ -47,6 +47,10 @@ pub struct PeerState {
     /// Its settings (absent when unreachable, or from a node without them).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings: Option<settings::NodeSettings>,
+    /// Its session list could not be had this time: the overview has its last known
+    /// one, or none, so a session missing from it has not necessarily stopped.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sessions_stale: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }

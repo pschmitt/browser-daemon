@@ -67,7 +67,7 @@ impl ManagedSession {
             hub.call_timeout(
                 "browsingContext.getTree",
                 serde_json::json!({ "maxDepth": 0 }),
-                Duration::from_secs(3),
+                TAB_QUERY_TIMEOUT,
             )
             .await
             .ok()
@@ -75,7 +75,8 @@ impl ManagedSession {
             .unwrap_or(0)
         } else {
             let url = format!("http://127.0.0.1:{}/json/list", self.port);
-            if let Ok(res) = http_client.get(&url).send().await {
+            let request = http_client.get(&url).timeout(TAB_QUERY_TIMEOUT);
+            if let Ok(res) = request.send().await {
                 if let Ok(targets) = res.json::<Vec<DevToolsTarget>>().await {
                     targets.iter().filter(|t| t.target_type == "page").count()
                 } else {
@@ -244,6 +245,8 @@ pub struct AppState {
     /// Public links to recordings and sessions (see shares.rs).
     pub shares: Arc<shares::Store>,
     pub peer_memory: Arc<crate::peer_memory::PeerMemory>,
+    /// What each peer last listed, for a poll that fails.
+    pub peer_lists: Arc<PeerListCache>,
     pub peers: Arc<RwLock<HashMap<String, String>>>,
     pub start_time: Instant,
     pub cluster_secret: Option<String>,

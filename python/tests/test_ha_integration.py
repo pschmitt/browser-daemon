@@ -529,3 +529,103 @@ async def test_api_timeouts_are_connection_errors(phase):
 
     with pytest.raises(api.BrowserDaemonConnectionError, match="Timed out"):
         await client.async_get_overview()
+
+
+@pytest.fixture
+def session_events(monkeypatch):
+    """Refreshes the real coordinator with an overview; returns the events it fired."""
+    update = ModuleType("homeassistant.helpers.update_coordinator")
+
+    class DataUpdateCoordinator:
+        def __class_getitem__(cls, item: Any) -> type:
+            return cls
+
+        def __init__(self, hass: Any, *args: Any, **kwargs: Any) -> None:
+            self.hass = hass
+
+    update.DataUpdateCoordinator = DataUpdateCoordinator
+    update.UpdateFailed = type("UpdateFailed", (Exception,), {})
+    monkeypatch.setitem(sys.modules, update.__name__, update)
+    monkeypatch.setattr(
+        sys.modules["homeassistant.core"], "callback", lambda f: f, raising=False
+    )
+    monkeypatch.setitem(sys.modules, "custom_components.browser_daemon.api", api)
+    name = "custom_components.browser_daemon.coordinator_under_test"
+    spec = importlib.util.spec_from_file_location(name, INTEGRATION / "coordinator.py")
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+
+    fired: list[tuple[str, str]] = []
+    hass = SimpleNamespace(
+        bus=SimpleNamespace(
+            async_fire=lambda event, data: fired.append(
+                (event.removeprefix("browser_daemon_session_"), data["session_id"])
+            )
+        )
+    )
+
+    class Client:
+        overview: dict[str, Any] = {}
+
+        async def async_get_overview(self) -> dict[str, Any]:
+            return self.overview
+
+        async def async_list_extension_browsers(self) -> list[Any]:
+            return []
+
+    client = Client()
+    entry = SimpleNamespace(options={}, data={}, title="test")
+    coordinator = module.BrowserDaemonCoordinator(hass, entry, client)
+
+    async def refresh(
+        sessions: dict[str, str], **peers: dict[str, Any]
+    ) -> list[tuple[str, str]]:
+        """`sessions`: id to node; `peers`: name to its state."""
+        client.overview = {
+            "local_node": {"name": "local"},
+            "peers": [
+                {"name": peer, "url": f"http://{peer}", "status": "online", **state}
+                for peer, state in peers.items()
+            ],
+            "sessions": [
+                {"id": sid, "node_name": node, "node_url": f"http://{node}"}
+                for sid, node in sessions.items()
+            ],
+        }
+        fired.clear()
+        await coordinator._async_update_data()
+        return sorted(fired)
+
+    return refresh
+
+
+@pytest.mark.asyncio
+async def test_session_events_follow_real_starts_and_stops(session_events):
+    assert await session_events({"a": "local", "b": "peer"}, peer={}) == []
+    assert await session_events({"a": "local", "c": "peer"}, peer={}) == [
+        ("started", "c"),
+        ("stopped", "b"),
+    ]
+    assert await session_events({}, peer={}) == [("stopped", "a"), ("stopped", "c")]
+    # A node that joins later brings new sessions; one that leaves the mesh ends them.
+    assert await session_events({"d": "new"}, peer={}, new={}) == [("started", "d")]
+    assert await session_events({}, peer={}) == [("stopped", "d")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("silent", [{"status": "unreachable"}, {"sessions_stale": True}])
+async def test_a_silent_node_fires_no_session_events(session_events, silent):
+    await session_events({"a": "peer", "b": "peer", "c": "local"}, peer={})
+    assert await session_events({"c": "local"}, peer=silent) == []
+    # Others are still followed meanwhile.
+    assert await session_events({}, peer=silent) == [("stopped", "c")]
+    # Back: only what really ended meanwhile is reported.
+    assert await session_events({"a": "peer"}, peer={}) == [("stopped", "b")]
+
+
+@pytest.mark.asyncio
+async def test_a_node_silent_at_startup_only_sets_its_baseline(session_events):
+    assert await session_events({}, peer={"status": "unreachable"}) == []
+    assert await session_events({"a": "peer"}, peer={}) == []
+    assert await session_events({"a": "peer", "b": "peer"}, peer={}) == [("started", "b")]

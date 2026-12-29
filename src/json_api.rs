@@ -84,18 +84,25 @@ pub(crate) async fn snapshot_sessions(state: &AppState) -> Vec<ManagedSession> {
     state.sessions.read().await.values().cloned().collect()
 }
 
+/// How long a listing of every session waits for one browser's tabs. Shorter than
+/// `PEER_POLL_TIMEOUT`, so a hung browser does not cost a peer the whole list.
+pub(crate) const TAB_QUERY_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// The tabs of all sessions, for listings. To look one page up, use `lookup_page`:
+/// it waits longer for a slow browser, and not for the others.
 pub(crate) async fn get_local_targets(state: &AppState) -> Vec<DevToolsTarget> {
     let sessions = snapshot_sessions(state).await;
     // All sessions at once: a hung one costs one wait, not one per session.
-    let mut all_targets: Vec<DevToolsTarget> = futures_util::future::join_all(
-        sessions
-            .iter()
-            .map(|session| session_targets(state, session)),
-    )
-    .await
-    .into_iter()
-    .flatten()
-    .collect();
+    let mut all_targets: Vec<DevToolsTarget> =
+        futures_util::future::join_all(sessions.iter().map(|session| async move {
+            tokio::time::timeout(TAB_QUERY_TIMEOUT, session_targets(state, session))
+                .await
+                .unwrap_or_default()
+        }))
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
 
     if let Ok(mut order) = state.tab_order.lock() {
         order.sort(&mut all_targets);
@@ -108,24 +115,72 @@ pub(crate) async fn get_local_targets(state: &AppState) -> Vec<DevToolsTarget> {
     all_targets
 }
 
+/// How long a page lookup still waits for the other sessions once one has shown
+/// the page: enough for a healthy browser to report the same id.
+const PAGE_LOOKUP_GRACE: Duration = Duration::from_millis(300);
+
+/// What the lookups find. After the first hit the others get `grace` to answer,
+/// so one that hangs does not hold it up.
+async fn hits_within<T>(
+    lookups: impl IntoIterator<Item = impl std::future::Future<Output = Option<T>>>,
+    grace: Duration,
+) -> Vec<T> {
+    use futures_util::StreamExt as _;
+    let mut pending: futures_util::stream::FuturesUnordered<_> = lookups.into_iter().collect();
+    let mut hits = Vec::new();
+    let mut deadline = None;
+    loop {
+        let next = match deadline {
+            None => pending.next().await,
+            Some(at) => tokio::time::timeout_at(at, pending.next())
+                .await
+                .ok()
+                .flatten(),
+        };
+        let Some(found) = next else {
+            return hits;
+        };
+        if let Some(hit) = found {
+            hits.push(hit);
+            deadline.get_or_insert_with(|| tokio::time::Instant::now() + grace);
+        }
+    }
+}
+
+/// The session showing a tab, and the tab; only `session` is asked when given.
+/// The errors are `resolve_page`'s.
+pub(crate) async fn lookup_page(
+    state: &AppState,
+    page_id: &str,
+    session: Option<Uuid>,
+) -> Result<(ManagedSession, DevToolsTarget), &'static str> {
+    let mut sessions = snapshot_sessions(state).await;
+    sessions.retain(|s| session.is_none_or(|id| s.id == id));
+    let targets = hits_within(
+        sessions.iter().map(|s| async move {
+            session_targets(state, s)
+                .await
+                .into_iter()
+                .find(|t| t.id == page_id)
+        }),
+        PAGE_LOOKUP_GRACE,
+    )
+    .await;
+    let page = resolve_page(&targets, page_id, session)?.clone();
+    let session = sessions
+        .into_iter()
+        .find(|s| page.session_id == Some(s.id))
+        .ok_or("Page not found")?;
+    Ok((session, page))
+}
+
 /// The session showing a tab, and the tab. A page id that more than one
 /// session shows is refused: it cannot be told whose it is.
 pub(crate) async fn find_page(
     state: &AppState,
     page_id: &str,
 ) -> Option<(ManagedSession, DevToolsTarget)> {
-    let sessions = snapshot_sessions(state).await;
-    let found = futures_util::future::join_all(sessions.into_iter().map(|session| async move {
-        let target = session_targets(state, &session)
-            .await
-            .into_iter()
-            .find(|t| t.id == page_id)?;
-        Some((session, target))
-    }))
-    .await;
-    let mut found = found.into_iter().flatten();
-    let first = found.next()?;
-    found.next().is_none().then_some(first)
+    lookup_page(state, page_id, None).await.ok()
 }
 
 /// The one page `page_id` names, in `session` when given. No page, or a page id
@@ -510,5 +565,27 @@ mod tests {
         let bare = parse_new_tab("https://x.test/?a=b&session_id=theirs").unwrap();
         assert_eq!(bare.session_id, None);
         assert!(bare.url.unwrap().starts_with("https://x.test/"));
+    }
+
+    #[tokio::test]
+    async fn a_hung_session_does_not_hold_a_page_lookup_up() {
+        // (delay in ms, what it finds)
+        let look = |specs: Vec<(u64, Option<u8>)>| {
+            hits_within(
+                specs.into_iter().map(|(ms, found)| async move {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                    found
+                }),
+                Duration::from_millis(200),
+            )
+        };
+        let t0 = Instant::now();
+        assert_eq!(look(vec![(20_000, Some(2)), (0, Some(1))]).await, [1]);
+        assert!(t0.elapsed() < Duration::from_secs(5));
+        // A second healthy one is still seen, so an ambiguous id stays refused.
+        assert_eq!(look(vec![(20, Some(2)), (0, Some(1))]).await, [1, 2]);
+        // Until something is found everybody is waited for.
+        assert_eq!(look(vec![(400, Some(2)), (0, None)]).await, [2]);
+        assert!(look(vec![(0, None)]).await.is_empty());
     }
 }

@@ -51,7 +51,11 @@ class BrowserDaemonCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             update_interval=timedelta(seconds=poll_interval),
         )
 
-        self._previous_sessions: dict[str, dict[str, Any]] = {}
+        # None until the first refresh, which only sets the baseline.
+        self._previous_sessions: dict[str, dict[str, Any]] | None = None
+        # Nodes (by name and URL) that have not reported since the first refresh:
+        # what they list first was there before.
+        self._unseen_nodes: set[str] = set()
 
     async def _async_update_data(self) -> dict[str, Any]:
         """Fetch latest overview data from browser-daemon."""
@@ -107,43 +111,7 @@ class BrowserDaemonCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         sessions = overview.get("sessions") or []
         sessions_by_id = {s["id"]: s for s in sessions if "id" in s}
 
-        # Fire lifecycle events for sessions
-        current_ids = set(sessions_by_id.keys())
-        previous_ids = set(self._previous_sessions.keys())
-
-        # Detected new sessions
-        for sid in current_ids - previous_ids:
-            sess_data = sessions_by_id[sid]
-            _LOGGER.debug(
-                "Browser session started: %s (%s)", sess_data.get("name"), sid
-            )
-            self.hass.bus.async_fire(
-                EVENT_SESSION_STARTED,
-                {
-                    "session_id": sid,
-                    "name": sess_data.get("name"),
-                    "profile": sess_data.get("profile"),
-                    "engine": sess_data.get("engine"),
-                    "node": sess_data.get("node_name") or local_name,
-                },
-            )
-
-        # Detected stopped sessions
-        for sid in previous_ids - current_ids:
-            old_sess = self._previous_sessions.get(sid, {})
-            _LOGGER.debug("Browser session stopped: %s (%s)", old_sess.get("name"), sid)
-            self.hass.bus.async_fire(
-                EVENT_SESSION_STOPPED,
-                {
-                    "session_id": sid,
-                    "name": old_sess.get("name"),
-                    "profile": old_sess.get("profile"),
-                    "engine": old_sess.get("engine"),
-                    "node": old_sess.get("node_name") or local_name,
-                },
-            )
-
-        self._previous_sessions = sessions_by_id
+        self._fire_session_events(sessions_by_id, peers, local_name)
 
         # Process profiles
         profiles = overview.get("profiles") or []
@@ -171,6 +139,63 @@ class BrowserDaemonCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "total_storage_bytes": overview.get("total_storage_bytes", 0),
             "max_storage_bytes": overview.get("max_storage_bytes", 0),
         }
+
+    def _fire_session_events(
+        self,
+        sessions: dict[str, dict[str, Any]],
+        peers: list[dict[str, Any]],
+        local_name: str,
+    ) -> None:
+        """Fire events for the sessions that started or stopped since the last refresh.
+
+        A node that did not report its sessions says nothing about them: those known
+        there are kept, without an event, until it does.
+        """
+        silent = {
+            key
+            for peer in peers
+            if peer.get("status") != "online" or peer.get("sessions_stale")
+            for key in (peer.get("name"), peer.get("url"))
+            if key
+        }
+
+        def is_on(session: dict[str, Any], nodes: set[str]) -> bool:
+            return session.get("node_name") in nodes or session.get("node_url") in nodes
+
+        def fire(event: str, sid: str, session: dict[str, Any]) -> None:
+            _LOGGER.debug("%s: %s (%s)", event, session.get("name"), sid)
+            self.hass.bus.async_fire(
+                event,
+                {
+                    "session_id": sid,
+                    "name": session.get("name"),
+                    "profile": session.get("profile"),
+                    "engine": session.get("engine"),
+                    "node": session.get("node_name") or local_name,
+                },
+            )
+
+        previous = self._previous_sessions
+        if previous is None:
+            self._previous_sessions = dict(sessions)
+            self._unseen_nodes = silent
+            return
+
+        for sid, session in sessions.items():
+            if sid not in previous and not is_on(session, self._unseen_nodes):
+                fire(EVENT_SESSION_STARTED, sid, session)
+
+        kept: dict[str, dict[str, Any]] = {}
+        for sid, session in previous.items():
+            if sid in sessions:
+                continue
+            if is_on(session, silent):
+                kept[sid] = session
+            else:
+                fire(EVENT_SESSION_STOPPED, sid, session)
+
+        self._previous_sessions = {**kept, **sessions}
+        self._unseen_nodes &= silent
 
     def get_active_session_for_profile(
         self, profile_name: str

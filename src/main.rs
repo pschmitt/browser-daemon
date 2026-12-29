@@ -1054,6 +1054,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         http_proxy_choices,
         shares,
         peer_memory,
+        peer_lists: Arc::default(),
         peers: Arc::new(RwLock::new(peer_map)),
         start_time: Instant::now(),
         auth,

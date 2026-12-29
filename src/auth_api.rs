@@ -23,8 +23,8 @@ pub(crate) async fn api_page_auth(
     Json(req): Json<AuthRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     state.check_auth(&headers)?;
-    let targets = get_local_targets(&state).await;
-    let page = resolve_page(&targets, &page_id, req.session_id)
+    let (_, page) = lookup_page(&state, &page_id, req.session_id)
+        .await
         .map_err(|e| api_error(StatusCode::NOT_FOUND, e))?;
     let session = match page.session_id {
         Some(sid) => state.sessions.read().await.get(&sid).cloned(),

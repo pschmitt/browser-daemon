@@ -213,21 +213,67 @@ pub(crate) struct PeerReport {
     pub(crate) max_storage_bytes: u64,
 }
 
-/// A GET of the overview's from a peer; empty when it cannot be had.
-pub(crate) async fn peer_poll<T: serde::de::DeserializeOwned + Default>(
+/// A GET of the overview's from a peer; None when it cannot be had.
+pub(crate) async fn peer_poll<T: serde::de::DeserializeOwned>(
     state: &AppState,
     url: String,
-) -> T {
-    match state
+) -> Option<T> {
+    state
         .peer_request(state.http_client.get(url))
         .timeout(PEER_POLL_TIMEOUT)
         .send()
         .await
-    {
-        Ok(r) => r.json().await.unwrap_or_default(),
-        Err(_) => T::default(),
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .json()
+        .await
+        .ok()
+}
+
+/// How long a peer's last lists stand in for ones it fails to send.
+const PEER_LISTS_KEPT: Duration = Duration::from_secs(30);
+
+/// One list of a peer's as it last sent it, and when.
+struct LastGood<T>(Option<(Instant, T)>);
+
+impl<T> Default for LastGood<T> {
+    fn default() -> Self {
+        Self(None)
     }
 }
+
+impl<T: Clone + Default> LastGood<T> {
+    /// The fresh list, else the last one unless it is too old, else an empty one.
+    fn or_last(&mut self, fresh: Option<T>, now: Instant) -> T {
+        if let Some(list) = fresh {
+            self.0 = Some((now, list.clone()));
+            return list;
+        }
+        self.0
+            .take_if(|(at, _)| now.saturating_duration_since(*at) >= PEER_LISTS_KEPT);
+        self.0
+            .as_ref()
+            .map(|(_, list)| list.clone())
+            .unwrap_or_default()
+    }
+}
+
+/// A peer's lists. Not its profiles: placement decides by them, and must see that
+/// they are incomplete rather than a copy that may have moved since.
+#[derive(Default)]
+struct PeerLists {
+    sessions: LastGood<Vec<SessionSummary>>,
+    targets: LastGood<Vec<DevToolsTarget>>,
+    recordings: LastGood<Vec<RecordingMeta>>,
+    shares: LastGood<Vec<ShareView>>,
+    notes: LastGood<HashMap<String, notes::NotesSummary>>,
+    item_labels: LastGood<HashMap<String, Vec<String>>>,
+}
+
+/// The peers' last lists, by URL.
+#[derive(Default)]
+pub struct PeerListCache(std::sync::Mutex<HashMap<String, PeerLists>>);
 
 /// Offers the SOCKS5 listener a peer advertises as a proxy of this node, logged
 /// in with the mesh's login (needs the cluster secret, which the peers share).
@@ -273,42 +319,48 @@ pub(crate) async fn refresh_mesh_proxies(state: &AppState) {
 }
 
 pub(crate) async fn fetch_peer(state: &AppState, name: String, url: String) -> PeerReport {
-    let unreachable = |latency_ms: Option<u64>, error: String| PeerReport {
-        state: PeerState {
-            ephemeral_provider: false,
-            vault_enabled: true,
-            vault_agent: None,
-            vault_host: None,
-            ephemeral_nodes: Vec::new(),
+    let unreachable = |latency_ms: Option<u64>, error: String| {
+        let mut known = state.peer_lists.0.lock().unwrap();
+        let known = known.entry(url.clone()).or_default();
+        let now = Instant::now();
+        PeerReport {
+            state: PeerState {
+                ephemeral_provider: false,
+                vault_enabled: true,
+                vault_agent: None,
+                vault_host: None,
+                ephemeral_nodes: Vec::new(),
+                name: name.clone(),
+                labels: Vec::new(),
+                groups: Vec::new(),
+                url: url.clone(),
+                status: "unreachable".to_string(),
+                version: None,
+                revision: None,
+                latency_ms,
+                active_sessions: 0,
+                max_sessions: 8,
+                profiles_count: 0,
+                recordings_count: 0,
+                storage_used_bytes: 0,
+                uptime_seconds: 0,
+                supported_engines: vec![BrowserEngine::Chromium],
+                proxies: Vec::new(),
+                settings: None,
+                sessions_stale: true,
+                error: Some(error),
+            },
             name: name.clone(),
-            labels: Vec::new(),
-            groups: Vec::new(),
             url: url.clone(),
-            status: "unreachable".to_string(),
-            version: None,
-            revision: None,
-            latency_ms,
-            active_sessions: 0,
-            max_sessions: 8,
-            profiles_count: 0,
-            recordings_count: 0,
-            storage_used_bytes: 0,
-            uptime_seconds: 0,
-            supported_engines: vec![BrowserEngine::Chromium],
-            proxies: Vec::new(),
-            settings: None,
-            error: Some(error),
-        },
-        name: name.clone(),
-        url: url.clone(),
-        sessions: Vec::new(),
-        profiles: Vec::new(),
-        targets: Vec::new(),
-        recordings: Vec::new(),
-        shares: Vec::new(),
-        notes: HashMap::new(),
-        item_labels: HashMap::new(),
-        max_storage_bytes: 0,
+            sessions: known.sessions.or_last(None, now),
+            profiles: Vec::new(),
+            targets: known.targets.or_last(None, now),
+            recordings: known.recordings.or_last(None, now),
+            shares: known.shares.or_last(None, now),
+            notes: known.notes.or_last(None, now),
+            item_labels: known.item_labels.or_last(None, now),
+            max_storage_bytes: 0,
+        }
     };
 
     let t0 = Instant::now();
@@ -340,8 +392,24 @@ pub(crate) async fn fetch_peer(state: &AppState, name: String, url: String) -> P
         peer_poll::<labels::LabelSync>(state, format!("{url}/api/label-sync")),
     );
     // Registries are compared whenever the overview is: a node that was away catches up.
-    labels::reconcile(state, &url, &label_sync.registry).await;
-    let item_labels = label_sync.items;
+    if let Some(ref sync) = label_sync {
+        labels::reconcile(state, &url, &sync.registry).await;
+    }
+    let sessions_stale = sessions.is_none();
+    let profiles = profiles.unwrap_or_default();
+    let (sessions, targets, recordings, shares, notes, item_labels) = {
+        let mut known = state.peer_lists.0.lock().unwrap();
+        let known = known.entry(url.clone()).or_default();
+        let now = Instant::now();
+        (
+            known.sessions.or_last(sessions, now),
+            known.targets.or_last(targets, now),
+            known.recordings.or_last(recordings, now),
+            known.shares.or_last(shares, now),
+            known.notes.or_last(notes, now),
+            known.item_labels.or_last(label_sync.map(|s| s.items), now),
+        )
+    };
 
     let (peer, name, max_storage_bytes) = match info {
         Some(info) => (
@@ -376,6 +444,7 @@ pub(crate) async fn fetch_peer(state: &AppState, name: String, url: String) -> P
                 supported_engines: info.supported_engines,
                 proxies: info.proxies,
                 settings: Some(info.settings),
+                sessions_stale,
                 error: None,
             },
             info.name,
@@ -406,6 +475,7 @@ pub(crate) async fn fetch_peer(state: &AppState, name: String, url: String) -> P
                 supported_engines: vec![BrowserEngine::Chromium],
                 proxies: Vec::new(),
                 settings: None,
+                sessions_stale,
                 error: None,
             },
             name,
@@ -432,6 +502,12 @@ pub async fn fetch_mesh_overview(state: &AppState) -> MeshOverview {
         let guard = state.peers.read().await;
         guard.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
     };
+    state
+        .peer_lists
+        .0
+        .lock()
+        .unwrap()
+        .retain(|url, _| peers.iter().any(|(_, u)| u == url));
 
     // This node and the peers at the same time.
     let local = async {
@@ -683,4 +759,36 @@ pub(crate) async fn api_mesh_overview(
         [(header::CONTENT_TYPE, "application/json")],
         snapshot.json.clone(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_poll_keeps_the_last_list_for_a_while() {
+        let mut list = LastGood::<Vec<u8>>::default();
+        let t0 = Instant::now();
+        assert!(list.or_last(None, t0).is_empty(), "nothing known yet");
+        assert_eq!(list.or_last(Some(vec![1, 2]), t0), [1, 2]);
+        let soon = t0 + PEER_LISTS_KEPT / 2;
+        assert_eq!(list.or_last(None, soon), [1, 2]);
+        // Failures do not extend it.
+        assert!(list.or_last(None, t0 + PEER_LISTS_KEPT).is_empty());
+        assert!(list.or_last(None, soon).is_empty(), "dropped for good");
+    }
+
+    #[test]
+    fn an_answer_always_replaces_the_last_list() {
+        let mut list = LastGood::default();
+        let t0 = Instant::now();
+        list.or_last(Some(vec![1, 2]), t0);
+        assert!(list.or_last(Some(vec![]), t0).is_empty(), "really stopped");
+        assert!(list.or_last(None, t0).is_empty());
+    }
+
+    #[test]
+    fn a_hung_browser_fits_into_a_peers_poll() {
+        assert!(TAB_QUERY_TIMEOUT + Duration::from_millis(500) <= PEER_POLL_TIMEOUT);
+    }
 }

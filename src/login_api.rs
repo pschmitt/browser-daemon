@@ -200,10 +200,11 @@ pub(crate) async fn api_session_login(
             "Login automation currently requires a Chromium session",
         ));
     }
-    let targets = get_local_targets(&state).await;
-    let page = targets
-        .iter()
-        .find(|t| t.id == req.tab && t.session_id == Some(id) && t.target_type == "page")
+    let page = lookup_page(&state, &req.tab, Some(id))
+        .await
+        .ok()
+        .map(|(_, page)| page)
+        .filter(|t| t.target_type == "page")
         .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "Tab not found in this session"))?;
     let initial_origin = parse_origin(&page.url)
         .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "Tab is not on an HTTP(S) page"))?;
@@ -235,10 +236,11 @@ pub(crate) async fn api_session_login(
             info!(session_id = %id, outcome, "Login attempt ended");
             return Ok(answer(outcome));
         }
-        let targets = get_local_targets(&state).await;
-        let Some(page) = targets
-            .iter()
-            .find(|t| t.id == req.tab && t.session_id == Some(id) && t.target_type == "page")
+        let Some(page) = lookup_page(&state, &req.tab, Some(id))
+            .await
+            .ok()
+            .map(|(_, page)| page)
+            .filter(|t| t.target_type == "page")
         else {
             return Err(api_error(
                 StatusCode::NOT_FOUND,

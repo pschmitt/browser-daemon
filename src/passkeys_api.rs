@@ -64,11 +64,9 @@ pub(crate) async fn api_session_passkey(
     // The page comes from the browser's own page list, never from what the caller
     // says, and must be one of this session's. The origin to sign for and the rp_id
     // follow from it: a page must not obtain an assertion for another site.
-    let targets = get_local_targets(&state).await;
-    let page = targets
-        .iter()
-        .find(|t| t.id == req.page_id && t.session_id == Some(id))
-        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "Page not found in this session"))?;
+    let (_, page) = lookup_page(&state, &req.page_id, Some(id))
+        .await
+        .map_err(|_| api_error(StatusCode::NOT_FOUND, "Page not found in this session"))?;
     let page_url = url::Url::parse(&page.url)
         .ok()
         .filter(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
@@ -249,11 +247,9 @@ pub(crate) async fn api_session_autofill(
 ) -> Result<impl IntoResponse, ApiError> {
     state.check_auth(&headers)?;
     state.vault_check(id).await?;
-    let targets = get_local_targets(&state).await;
-    let page = targets
-        .iter()
-        .find(|t| t.id == req.page_id && t.session_id == Some(id))
-        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "Page not found in this session"))?;
+    let (_, page) = lookup_page(&state, &req.page_id, Some(id))
+        .await
+        .map_err(|_| api_error(StatusCode::NOT_FOUND, "Page not found in this session"))?;
     let (host, page_url) = page_address(&page.url)?;
     if let Some(session) = state.sessions.read().await.get(&id) {
         session.activity.touch();
@@ -451,9 +447,9 @@ pub(crate) async fn api_page_autofill(
         }
         return Ok(Json(serde_json::json!({ "filled": filled })));
     }
-    let targets = get_local_targets(&state).await;
-    let page =
-        resolve_page(&targets, &page_id, None).map_err(|e| api_error(StatusCode::NOT_FOUND, e))?;
+    let (_, page) = lookup_page(&state, &page_id, None)
+        .await
+        .map_err(|e| api_error(StatusCode::NOT_FOUND, e))?;
     let actual = url::Url::parse(&page.url)
         .ok()
         .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
