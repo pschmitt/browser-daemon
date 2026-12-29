@@ -154,7 +154,8 @@ pub async fn start(config: Config, policy: Policy) -> std::io::Result<tokio::tas
         // Direct connections only, and the route never changes: the sender
         // stays alive here so the receivers never report a change.
         let (_direct, rx) = watch::channel(None);
-        while let Ok((client, peer)) = listener.accept().await {
+        loop {
+            let (client, peer) = relay::accept(&listener).await;
             if !config.allow.is_empty() && !config.allow.iter().any(|n| n.contains(peer.ip())) {
                 debug!(peer = %peer, "SOCKS5 egress client outside the allowed networks");
                 continue;

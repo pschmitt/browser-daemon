@@ -1078,6 +1078,8 @@ in
               ]
             );
             LoadCredential = lib.optional cfg.oidc.enable "oidc-client-secret:${cfg.oidc.clientSecretFile}";
+            # Every proxied connection takes two descriptors; the usual soft limit is 1024.
+            LimitNOFILE = lib.mkDefault 65536;
             Restart = "always";
             RestartSec = 2;
             KillMode = lib.mkIf cfg.keepSessionsOnRestart "process";

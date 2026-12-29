@@ -88,7 +88,8 @@ pub async fn start(
     );
     let (config, own) = (Arc::new(config), Arc::new(own));
     Ok(tokio::spawn(async move {
-        while let Ok((client, peer)) = listener.accept().await {
+        loop {
+            let (client, peer) = relay::accept(&listener).await;
             if !config.allow.is_empty() && !config.allow.iter().any(|n| n.contains(peer.ip())) {
                 debug!(peer = %peer, "HTTP proxy client outside the allowed networks");
                 continue;

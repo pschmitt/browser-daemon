@@ -4,8 +4,9 @@
 //! the browser reconnects through the new route.
 //!
 //! What a page in the session can reach is limited: never the machine the
-//! browser runs on (loopback), never link-local addresses (cloud metadata),
-//! and never the daemons of the mesh by name. Otherwise a page, or an agent
+//! browser runs on (loopback, and the daemon's ports on its other addresses),
+//! never link-local addresses (cloud metadata), and never the daemons of the mesh
+//! by name. Otherwise a page, or an agent
 //! that was told to open a link, could read the daemon's dashboard through
 //! its own browser and take over every session.
 //!
@@ -15,7 +16,7 @@
 
 use std::collections::HashSet;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -23,7 +24,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::peerproc::Owner;
 use crate::proxies::{Proxy, Upstream};
@@ -31,6 +32,10 @@ use crate::proxies::{Proxy, Upstream};
 /// Per address tried: an address that silently drops packets must not stall the rest.
 const CONNECT_ATTEMPT: Duration = Duration::from_secs(4);
 const HANDSHAKE: Duration = Duration::from_secs(15);
+/// Before accepting again after an error that does not go away by itself at once.
+const ACCEPT_RETRY: Duration = Duration::from_secs(1);
+/// The EC2 metadata service over IPv6 (its IPv4 address is link-local).
+const METADATA_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254);
 
 /// Host names of the mesh's daemons (this node's, its peers'): not reachable
 /// through a relay.
@@ -61,6 +66,28 @@ pub fn deny_url(url: &str) {
     }
 }
 
+/// The ports this daemon listens on.
+fn own_ports() -> &'static RwLock<HashSet<u16>> {
+    static PORTS: OnceLock<RwLock<HashSet<u16>>> = OnceLock::new();
+    PORTS.get_or_init(Default::default)
+}
+
+/// Denies ports of this daemon on every address of this machine. Its other ports
+/// stay reachable: a site hosted on the node's machine is a site like any other.
+pub fn deny_ports(ports: impl IntoIterator<Item = u16>) {
+    own_ports().write().unwrap().extend(ports);
+}
+
+/// Whether an address is one of this machine's now (they come and go with VPNs and
+/// DHCP): only such an address can be bound to.
+fn is_own_address(ip: IpAddr) -> bool {
+    std::net::UdpSocket::bind((ip.to_canonical(), 0)).is_ok()
+}
+
+fn own_daemon(ip: IpAddr, port: u16) -> bool {
+    own_ports().read().unwrap().contains(&port) && is_own_address(ip)
+}
+
 /// Whether a URL can be a peer: http(s), and not an address of this machine.
 pub fn peer_url_ok(url: &str) -> bool {
     let Ok(u) = url::Url::parse(url) else {
@@ -75,23 +102,23 @@ pub fn peer_url_ok(url: &str) -> bool {
         })
 }
 
-/// Loopback, unspecified and link-local addresses, however they are written
-/// (v4-mapped included).
+/// Loopback, unspecified, link-local and metadata addresses, however they are
+/// written (v4-mapped included).
 fn ip_denied(ip: IpAddr) -> bool {
     let ip = ip.to_canonical();
     ip.is_loopback()
         || ip.is_unspecified()
         || match ip {
             IpAddr::V4(v4) => v4.is_link_local(),
-            IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
+            IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80 || v6 == METADATA_V6,
         }
 }
 
 /// Whether the relay may connect to a target by its name, before resolving it.
-fn name_denied(name: &str) -> bool {
+fn name_denied(name: &str, port: u16) -> bool {
     let n = normalize(name);
     if let Ok(ip) = n.parse::<IpAddr>() {
-        return ip_denied(ip);
+        return ip_denied(ip) || own_daemon(ip, port);
     }
     n == "localhost" || n.ends_with(".localhost") || denied_hosts().read().unwrap().contains(&n)
 }
@@ -113,11 +140,11 @@ impl Policy {
         Self { enforce: false }
     }
 
-    fn denies(&self, target: &Target) -> bool {
+    fn denies(&self, target: &Target, port: u16) -> bool {
         self.enforce
             && match target {
-                Target::Ip(ip) => ip_denied(*ip),
-                Target::Name(n) => name_denied(n),
+                Target::Ip(ip) => ip_denied(*ip) || own_daemon(*ip, port),
+                Target::Name(n) => name_denied(n, port),
             }
     }
 }
@@ -157,7 +184,8 @@ impl Relay {
         let owner = Arc::new(Owner::default());
         let accept_owner = owner.clone();
         let accept = tokio::spawn(async move {
-            while let Ok((client, peer)) = listener.accept().await {
+            loop {
+                let (client, peer) = accept(&listener).await;
                 let rx = rx.clone();
                 let owner = accept_owner.clone();
                 tokio::spawn(async move {
@@ -198,6 +226,33 @@ impl Relay {
     pub fn set(&self, upstream: Option<Proxy>) {
         info!(port = self.port, upstream = ?upstream.as_ref().map(|p| &p.id), "Switching session proxy");
         self.upstream.send_replace(upstream);
+    }
+}
+
+/// The next connection of a listener. An error is not the end of it: one connection
+/// was given up, or the process is out of file descriptors for a moment.
+pub(crate) async fn accept(listener: &TcpListener) -> (TcpStream, SocketAddr) {
+    accept_from(|| listener.accept()).await
+}
+
+async fn accept_from<T, F: std::future::Future<Output = io::Result<T>>>(
+    mut next: impl FnMut() -> F,
+) -> T {
+    loop {
+        match next().await {
+            Ok(connection) => return connection,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionRefused
+                ) => {}
+            Err(e) => {
+                warn!(error = %e, "Cannot accept a proxy connection; trying again");
+                tokio::time::sleep(ACCEPT_RETRY).await;
+            }
+        }
     }
 }
 
@@ -248,7 +303,7 @@ pub(crate) async fn serve_as(
     let (target, port) = tokio::time::timeout(HANDSHAKE, socks5_accept(&mut client, logins))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "client handshake"))??;
-    if policy.denies(&target) {
+    if policy.denies(&target, port) {
         // 0x02: not allowed by the ruleset.
         client.write_all(&[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
         return Err(invalid("destination not allowed"));
@@ -293,7 +348,7 @@ where
         tokio::time::timeout(HANDSHAKE, socks5_accept_as(&mut client, &[], password))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "client handshake"))??;
-    if policy.denies(&target) {
+    if policy.denies(&target, port) {
         client.write_all(&[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
         return Err(invalid("destination not allowed"));
     }
@@ -392,9 +447,9 @@ async fn socks5_accept_as(
 
 /// Compares without stopping at the first difference.
 pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let mut diff = (a.len() ^ b.len()) as u8;
+    let mut diff = a.len() ^ b.len();
     for (x, y) in a.iter().zip(b) {
-        diff |= x ^ y;
+        diff |= usize::from(x ^ y);
     }
     diff == 0
 }
@@ -426,7 +481,7 @@ async fn connect_any(host: &str, port: u16, policy: Option<Policy>) -> io::Resul
     let mut addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
     // A name that resolves to a forbidden address (DNS rebinding) is refused too.
     if let Some(policy) = policy {
-        addrs.retain(|a| !policy.denies(&Target::Ip(a.ip())));
+        addrs.retain(|a| !policy.denies(&Target::Ip(a.ip()), port));
     }
     addrs.sort_by_key(SocketAddr::is_ipv6);
     let mut last = io::Error::new(io::ErrorKind::NotFound, format!("{host}: no addresses"));
@@ -484,7 +539,7 @@ pub(crate) async fn open_host(
         Err(_) if !host.is_empty() && host.len() <= 255 => Target::Name(host.to_string()),
         Err(_) => return Err(invalid("bad host name")),
     };
-    if policy.denies(&target) {
+    if policy.denies(&target, port) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "destination not allowed",
@@ -731,9 +786,51 @@ mod tests {
         assert!(via_relay(relay.port(), "127.0.0.1", echo).await.is_err());
     }
 
+    #[tokio::test]
+    async fn an_accept_error_does_not_end_the_listener() {
+        // Out of descriptors, a connection given up, then a good one.
+        let mut results = vec![
+            Ok(7),
+            Err(io::ErrorKind::ConnectionAborted.into()),
+            Err(io::Error::from_raw_os_error(libc::EMFILE)),
+        ];
+        let got = accept_from(|| std::future::ready(results.pop().unwrap())).await;
+        assert_eq!(got, 7);
+        assert!(results.is_empty());
+    }
+
+    #[test]
+    fn lengths_count_in_full_when_comparing() {
+        assert!(constant_time_eq(b"abc", b"abc"));
+        assert!(!constant_time_eq(b"abc", b"abd"));
+        assert!(!constant_time_eq(b"", &[b'x'; 256]));
+        assert!(!constant_time_eq(&[b'x'; 512], b""));
+    }
+
+    #[test]
+    fn the_daemons_ports_are_denied_on_the_machines_own_addresses_only() {
+        const PORT: u16 = 39_871;
+        deny_ports([PORT]);
+        let denied = |ip: IpAddr, port| {
+            let p = Policy::strict();
+            let as_name = p.denies(&Target::Name(ip.to_string()), port);
+            assert_eq!(p.denies(&Target::Ip(ip), port), as_name);
+            as_name
+        };
+        // Another machine may use the same port.
+        assert!(!denied("192.0.2.1".parse().unwrap(), PORT));
+        // An address of this machine, if it has one besides loopback (nothing is sent).
+        let s = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        if s.connect("192.0.2.1:9").is_ok() {
+            let own = s.local_addr().unwrap().ip();
+            assert!(denied(own, PORT), "{own}");
+            assert!(!denied(own, 443), "{own}: a site hosted here");
+        }
+    }
+
     #[test]
     fn loopback_and_link_local_are_never_reachable() {
-        let denied = |t: Target| Policy::strict().denies(&t);
+        let denied = |t: Target| Policy::strict().denies(&t, 443);
         for ip in [
             "127.0.0.1",
             "127.1.2.3",
@@ -744,6 +841,7 @@ mod tests {
             "::ffff:0.0.0.0",
             "169.254.169.254",
             "fe80::1",
+            "fd00:ec2::254",
         ] {
             assert!(denied(Target::Ip(ip.parse().unwrap())), "{ip}");
             assert!(denied(Target::Name(ip.into())), "{ip} as a name");
@@ -761,14 +859,14 @@ mod tests {
             assert!(denied(Target::Name(n.into())), "{n}");
         }
         assert!(!denied(Target::Name("example.com".into())));
-        assert!(!Policy::permissive().denies(&Target::Name("localhost".into())));
+        assert!(!Policy::permissive().denies(&Target::Name("localhost".into()), 443));
     }
 
     #[test]
     fn the_mesh_daemons_are_not_reachable_by_name() {
         deny_hosts(["Browser.Fnuc.Test".to_string()]);
         deny_url("https://browser.rofl-13.test:8443/");
-        let denied = |n: &str| Policy::strict().denies(&Target::Name(n.into()));
+        let denied = |n: &str| Policy::strict().denies(&Target::Name(n.into()), 443);
         assert!(denied("browser.fnuc.test"));
         assert!(denied("browser.fnuc.test."));
         assert!(denied("browser.rofl-13.test"));

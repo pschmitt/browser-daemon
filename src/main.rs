@@ -879,6 +879,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let hosts = auth::HostPolicy::new(&public_url, &args.allowed_hosts, args.bind.port());
     // The browsers must not reach the daemon (or its mesh) through their relay.
     relay::deny_hosts(hosts.names());
+    relay::deny_ports(
+        [Some(args.bind), args.socks_listen, args.http_proxy_listen]
+            .into_iter()
+            .flatten()
+            .map(|a| a.port()),
+    );
     for url in peer_map.values() {
         relay::deny_url(url);
     }
