@@ -28,7 +28,7 @@
 //! all later results, as filled secrets are.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -431,6 +431,7 @@ pub async fn run(args: McpArgs) -> R<()> {
         retrying: AtomicBool::new(false),
         calls: std::sync::Mutex::new(HashMap::new()),
     });
+    let _ = tokio::task::spawn_blocking(|| sweep_private(&private_dir())).await;
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     while let Some(line) = lines.next_line().await? {
         let Ok(msg) = serde_json::from_str::<Value>(&line) else {
@@ -2074,31 +2075,13 @@ impl State {
         ext: &str,
         minutes: u64,
     ) -> Result<PathBuf, String> {
-        use std::io::Write as _;
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-        let base = std::env::var_os("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-            .join("browser-daemon-mcp");
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&base)
-            .map_err(|e| format!("Could not create {}: {e}", base.display()))?;
-        let path = base.join(format!("{stem}-{}.{ext}", uuid::Uuid::new_v4().simple()));
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-            .map_err(|e| format!("Could not write {}: {e}", path.display()))?;
-        file.write_all(content.as_bytes())
-            .map_err(|e| format!("Could not write {}: {e}", path.display()))?;
+        let (path, held) = private_file(&private_dir(), stem, content, ext)?;
         self.exports.lock().unwrap().push(path.clone());
         let gone = path.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(minutes * 60)).await;
             let _ = tokio::fs::remove_file(gone).await;
+            drop(held);
         });
         Ok(path)
     }
@@ -3111,6 +3094,95 @@ fn restart_note(target: &Target) -> String {
             "The browser they used may have closed with them: open your page again, and sign in again if needed."
         }
     )
+}
+
+// ------------------------------------------------------------ private files
+
+/// Where exported logins and secrets are written.
+fn private_dir() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("browser-daemon-mcp")
+}
+
+/// In the name of a file whose server holds a lock on it for as long as it lives.
+const HELD: &str = "-held-";
+/// The longest a file is kept (`minutes`).
+const PRIVATE_MAX: Duration = Duration::from_secs(120 * 60);
+
+/// Takes the lock on a private file, unless a living server has it. The system
+/// lets go of it when that server ends, however it ends.
+fn hold(file: &std::fs::File) -> bool {
+    use std::os::fd::AsRawFd;
+    // SAFETY: the descriptor is open for as long as `file` is borrowed.
+    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+}
+
+/// Writes `content` to a new file in `dir` that only this user can read. The open
+/// file holds the lock that keeps `sweep_private` of other servers off it.
+fn private_file(
+    dir: &Path,
+    stem: &str,
+    content: &str,
+    ext: &str,
+) -> Result<(PathBuf, std::fs::File), String> {
+    use std::io::Write as _;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let path = dir.join(format!("{stem}{HELD}{id}.{ext}"));
+    // Under another name until it is locked and complete.
+    let new = dir.join(format!("{stem}-new-{id}"));
+    let write = || -> std::io::Result<std::fs::File> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&new)?;
+        if !hold(&file) {
+            return Err(std::io::Error::last_os_error());
+        }
+        file.write_all(content.as_bytes())?;
+        std::fs::rename(&new, &path)?;
+        Ok(file)
+    };
+    match write() {
+        Ok(file) => Ok((path, file)),
+        Err(e) => {
+            let _ = std::fs::remove_file(&new);
+            Err(format!("Could not write {}: {e}", path.display()))
+        }
+    }
+}
+
+/// Removes the private files of servers that were killed before they could: those
+/// nobody holds. A file without a lock (an older version's, or one just being
+/// written) goes once it is older than any is kept.
+fn sweep_private(dir: &Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let ours = name.starts_with("login-") || name.starts_with("secret-");
+        // Not following links.
+        if !ours || !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let Ok(file) = std::fs::File::open(entry.path()) else {
+            continue;
+        };
+        let expired = file
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > PRIVATE_MAX));
+        if (name.contains(HELD) || expired) && hold(&file) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 // ------------------------------------------------- page scripts and parsing
@@ -5056,6 +5128,42 @@ done
         assert_eq!(kept.target.profile.as_deref(), Some("work"));
         std::fs::rename(fake.dir.path().join("away"), &cmd).unwrap();
         assert_eq!(fake.call("x").await["content"][0]["text"], "ok");
+    }
+
+    #[test]
+    fn only_private_files_of_ended_servers_are_swept() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("private");
+        let (living, held) = private_file(&dir, "login", "made-up", "txt").unwrap();
+        let mode = std::fs::metadata(&living).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let (killed, lock) = private_file(&dir, "secret", "made-up", "json").unwrap();
+        assert_eq!(std::fs::read_to_string(&killed).unwrap(), "made-up");
+        // What the system does when the process ends.
+        drop(lock);
+        // Without a lock: an older version's files, and somebody else's.
+        let file = |name: &str, age: u64| {
+            let path = dir.join(name);
+            let f = std::fs::File::create(&path).unwrap();
+            f.set_modified(std::time::SystemTime::now() - Duration::from_secs(age))
+                .unwrap();
+            path
+        };
+        let recent = file("login-0a.txt", 60 * 60);
+        let old = file("secret-0b.txt", 121 * 60);
+        let other = file("notes.txt", 999 * 60);
+        let outside = tmp.path().join("outside");
+        std::fs::write(&outside, "x").unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("login-held-link.txt")).unwrap();
+        sweep_private(&dir);
+        assert!(living.exists() && recent.exists() && other.exists() && outside.exists());
+        assert!(!killed.exists() && !old.exists());
+        drop(held);
+        sweep_private(&dir);
+        assert!(!living.exists());
+        // No directory yet: nothing to do.
+        sweep_private(&tmp.path().join("none"));
     }
 
     #[test]
