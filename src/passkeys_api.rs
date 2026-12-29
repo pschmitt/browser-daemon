@@ -621,6 +621,13 @@ pub(crate) struct AgentPasskeyRequest {
     /// How long to stay armed (default 5 minutes, at most 30).
     #[serde(default)]
     pub(crate) seconds: Option<u64>,
+    /// Which passkey to use when a site has several: a vault entry's name or id,
+    /// or its username.
+    #[serde(default)]
+    pub(crate) account: Option<String>,
+    /// Only report the state of the sign-ins (armed or not, how the last went).
+    #[serde(default)]
+    pub(crate) status: bool,
     /// Registration (`create()`) instead of sign-in: arm for one site and vault
     /// entry, or ask how it went (`status`), or disarm (`seconds` 0).
     #[serde(default)]
@@ -736,6 +743,16 @@ pub(crate) async fn api_session_agent_passkey(
         );
         return Ok(Json(state.agent_passkeys.create_state(id)));
     }
+    if req.status {
+        return Ok(Json(state.agent_passkeys.sign_state(id)));
+    }
+    let account = req
+        .account
+        .map(|a| a.trim().to_string())
+        .filter(|a| !a.is_empty());
+    if account.as_ref().is_some_and(|a| a.len() > 256) {
+        return Err(api_error(StatusCode::BAD_REQUEST, "Not an account"));
+    }
     let sites: Vec<String> = req
         .sites
         .iter()
@@ -770,6 +787,7 @@ pub(crate) async fn api_session_agent_passkey(
         id,
         browser_ws,
         sites.clone(),
+        account,
         std::time::Instant::now() + std::time::Duration::from_secs(seconds),
     );
     Ok(Json(

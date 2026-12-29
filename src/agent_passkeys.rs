@@ -120,6 +120,11 @@ pub fn site_allowed(sites: &[String], rp_id: &str) -> bool {
 struct Armed {
     sites: Vec<String>,
     until: Instant,
+    /// Which passkey signs when a site has several: a vault entry's name or id,
+    /// or its username.
+    account: Option<String>,
+    /// How the last sign-in went: the site it was for, or why it failed.
+    last_sign: Option<Result<String, String>>,
     /// The registration the session is armed for, if any.
     create: Option<CreateArm>,
     /// How the last registration went.
@@ -194,6 +199,7 @@ impl Watchers {
         session: Uuid,
         browser_ws: String,
         sites: Vec<String>,
+        account: Option<String>,
         until: Instant,
     ) {
         {
@@ -205,6 +211,8 @@ impl Watchers {
                     until
                 };
                 a.sites = sites;
+                a.account = account;
+                a.last_sign = None;
                 return;
             }
             if sites.is_empty() {
@@ -212,6 +220,42 @@ impl Watchers {
             }
         }
         self.start(broker, session, browser_ws, sites, until);
+        if let Some(a) = self.armed.lock().unwrap().get_mut(&session) {
+            a.account = account;
+        }
+    }
+
+    /// What the sign-ins of `session` are up to: armed (sites, account, seconds
+    /// left) and how the last one went.
+    pub fn sign_state(&self, session: Uuid) -> Value {
+        let armed = self.armed.lock().unwrap();
+        let Some(a) = armed.get(&session) else {
+            return json!({ "armed": false });
+        };
+        let left = a.until.saturating_duration_since(Instant::now()).as_secs();
+        let live = left > 0 && !a.sites.is_empty();
+        let mut state = json!({ "armed": live });
+        if live {
+            state["sites"] = json!(a.sites);
+            state["account"] = json!(a.account);
+            state["seconds_left"] = json!(left);
+        }
+        match &a.last_sign {
+            Some(Ok(rp_id)) => state["last"] = json!({ "ok": true, "rp_id": rp_id }),
+            Some(Err(e)) => state["last"] = json!({ "ok": false, "error": e }),
+            None => {}
+        }
+        state
+    }
+
+    fn account(&self, session: Uuid) -> Option<String> {
+        self.armed.lock().unwrap().get(&session)?.account.clone()
+    }
+
+    fn finish_sign(&self, session: Uuid, outcome: Result<String, String>) {
+        if let Some(a) = self.armed.lock().unwrap().get_mut(&session) {
+            a.last_sign = Some(outcome);
+        }
     }
 
     /// Puts the hook on every page of `session` for its whole life, so sites see
@@ -238,6 +282,8 @@ impl Watchers {
             Armed {
                 sites,
                 until,
+                account: None,
+                last_sign: None,
                 create: None,
                 last_create: None,
                 generation,
@@ -492,7 +538,19 @@ impl Watchers {
                         let signed = if creating {
                             create(&watchers, &broker, session, &target, &url, &payload).await
                         } else {
-                            sign(&broker, &target, &url, &payload, &sites).await
+                            let account = watchers.account(session);
+                            let signed =
+                                sign(&broker, &target, &url, &payload, &sites, account).await;
+                            if !sites.is_empty() {
+                                watchers.finish_sign(
+                                    session,
+                                    match &signed {
+                                        Ok((_, (_, rp_id))) => Ok(rp_id.clone()),
+                                        Err((_, e)) => Err(e.clone()),
+                                    },
+                                );
+                            }
+                            signed.map(|(id, (answer, _))| (id, answer))
                         };
                         let (id, answer) = match signed {
                             Ok((id, answer)) => (id, answer),
@@ -525,15 +583,21 @@ impl Watchers {
     }
 }
 
+/// A page's request id with its assertion and the site that is for, or the id
+/// (when it could be read) and why there is none.
+type Signed = Result<(Option<String>, (Value, String)), (Option<String>, String)>;
+
 /// Has the secret agent sign one page request. Gives the page's request id and
-/// the assertion, or the request id (when it could be read) and why not.
+/// the assertion with the site it is for, or the request id (when it could be
+/// read) and why not.
 async fn sign(
     broker: &Broker,
     target: &str,
     url: &str,
     payload: &str,
     sites: &[String],
-) -> Result<(Option<String>, Value), (Option<String>, String)> {
+    account: Option<String>,
+) -> Signed {
     let req: Value =
         serde_json::from_str(payload).map_err(|_| (None, "Unreadable request".to_string()))?;
     let id = req["id"]
@@ -588,7 +652,7 @@ async fn sign(
             target.to_string(),
             rp_id.clone(),
             "assert",
-            None,
+            account,
             Signing {
                 origin: Some(page.origin().ascii_serialization()),
                 challenge: Some(challenge.to_string()),
@@ -599,7 +663,7 @@ async fn sign(
         .map_err(|e| fail(&e))?;
     info!(rp_id = %rp_id, "Agent passkey sign-in sent to the secret agent");
     match wait_for(broker, request).await {
-        Ok(answer) => Ok((id, answer)),
+        Ok(answer) => Ok((id, (answer, rp_id))),
         Err(e) => Err(fail(&e)),
     }
 }
@@ -802,6 +866,8 @@ mod tests {
         let entry = |sites: Vec<String>, until| Armed {
             sites,
             until,
+            account: None,
+            last_sign: None,
             create: None,
             last_create: None,
             generation: 0,
@@ -828,6 +894,37 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_learns_how_its_sign_in_went() {
+        let w = Watchers::default();
+        let id = Uuid::new_v4();
+        assert_eq!(w.sign_state(id), json!({ "armed": false }));
+        w.armed.lock().unwrap().insert(
+            id,
+            Armed {
+                sites: vec!["github.com".into()],
+                until: Instant::now() + Duration::from_secs(60),
+                account: Some("me".into()),
+                last_sign: None,
+                create: None,
+                last_create: None,
+                generation: 0,
+            },
+        );
+        assert_eq!(w.account(id).as_deref(), Some("me"));
+        let state = w.sign_state(id);
+        assert_eq!(state["armed"], true);
+        assert_eq!(state["account"], "me");
+        assert!(state["last"].is_null());
+        w.finish_sign(id, Err("several".into()));
+        assert_eq!(
+            w.sign_state(id)["last"],
+            json!({ "ok": false, "error": "several" })
+        );
+        w.finish_sign(id, Ok("github.com".into()));
+        assert_eq!(w.sign_state(id)["last"]["ok"], true);
+    }
+
+    #[test]
     fn the_live_view_learns_what_the_agent_is_armed_for() {
         let w = Watchers::default();
         let id = Uuid::new_v4();
@@ -838,6 +935,8 @@ mod tests {
             Armed {
                 sites: vec!["github.com".into()],
                 until: later,
+                account: None,
+                last_sign: None,
                 create: Some(CreateArm::new(
                     "e".into(),
                     "example.org".into(),
@@ -860,6 +959,8 @@ mod tests {
             Armed {
                 sites: Vec::new(),
                 until: Instant::now(),
+                account: None,
+                last_sign: None,
                 create: Some(CreateArm::new(
                     "Google gplay".into(),
                     "google.com".into(),
@@ -969,7 +1070,7 @@ mod tests {
             json!({ "id": "abc", "rpId": rp, "challenge": "AAEC", "allow": [] }).to_string()
         };
         let sites = vec!["example.com".to_string()];
-        let err = |r: Result<(Option<String>, Value), (Option<String>, String)>| r.unwrap_err();
+        let err = |r: Signed| r.unwrap_err();
         // Another site than armed for.
         let (id, e) = err(sign(
             &broker,
@@ -977,6 +1078,7 @@ mod tests {
             "https://login.other.test/",
             &req("other.test"),
             &sites,
+            None,
         )
         .await);
         assert_eq!(id.as_deref(), Some("abc"));
@@ -988,6 +1090,7 @@ mod tests {
             "https://evil.test/",
             &req("example.com"),
             &sites,
+            None,
         )
         .await);
         assert!(e.contains("may not ask"), "{e}");
@@ -998,6 +1101,7 @@ mod tests {
             "http://example.com/",
             &req("example.com"),
             &sites,
+            None,
         )
         .await);
         assert!(e.contains("secure"), "{e}");
@@ -1008,6 +1112,7 @@ mod tests {
             "https://login.example.com/",
             &req("example.com"),
             &sites,
+            None,
         )
         .await);
         assert!(e.contains("No secret agent"), "{e}");

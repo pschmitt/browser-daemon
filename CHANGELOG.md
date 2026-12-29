@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+### Added
+
+* `browser_passkey` takes an `account` for sites with passkeys of several accounts
+  (github.com refused these sign-ins before), and `status=true` tells an agent how
+  the last sign-in went, with the accounts to choose from.
+
+### Changed
+
+* Home Assistant integration: needs Home Assistant 2026.8 or newer, which it already
+  relied on. Devices are looked up without the call that stops working in 2027.8.
+
+### Fixed
+
+* Home Assistant integration: a duplicate key in `services.yaml`.
+
 ## [0.25.0] - 2026-12-29
 
 ### Fixed

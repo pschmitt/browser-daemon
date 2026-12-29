@@ -397,6 +397,57 @@ fn accepted(found: Vec<serde_json::Value>, allow: &[String]) -> Vec<serde_json::
         .collect()
 }
 
+/// The passkeys' accounts, to choose from.
+fn accounts(found: &[serde_json::Value]) -> String {
+    found
+        .iter()
+        .map(|p| {
+            let name = p["name"].as_str().unwrap_or("?");
+            match p["passkey_user"].as_str().or(p["user"].as_str()) {
+                Some(user) if !user.is_empty() => format!("{user} ({name})"),
+                _ => name.to_string(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The id of the one entry in `found` that `want` names: by id, name or username.
+fn pick_passkey(found: &[serde_json::Value], want: &str, rp_id: &str) -> Result<String, String> {
+    let mut hits = found.iter().filter(|p| {
+        ["id", "name", "user", "passkey_user"]
+            .iter()
+            .any(|k| p[k].as_str().is_some_and(|v| v.eq_ignore_ascii_case(want)))
+    });
+    match (hits.next(), hits.next()) {
+        (Some(hit), None) => hit["id"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| "Unexpected rbw output: a passkey without an entry id".into()),
+        (Some(_), Some(_)) => Err(format!(
+            "Several passkeys for {rp_id} belong to {want}: {}. Name the username",
+            accounts(found)
+        )),
+        _ if found.is_empty() => Err(format!("No passkey for {rp_id} the site accepts")),
+        _ => Err(format!(
+            "No passkey for {rp_id} belongs to {want}. There are: {}",
+            accounts(found)
+        )),
+    }
+}
+
+/// When signing failed because several passkeys match: which ones.
+async fn several_passkeys(req: &Request, args: &SecretAgentArgs) -> Option<String> {
+    let found = find(req, args).await.ok()?;
+    let found = found.as_array().filter(|f| f.len() > 1)?;
+    Some(format!(
+        "Several passkeys for {} match: {}. Name the account to sign in with, or enter the \
+         username on the page first",
+        req.rp_id,
+        accounts(found)
+    ))
+}
+
 async fn unlocked(args: &SecretAgentArgs) -> bool {
     if !args.api.is_empty() {
         return tokio::time::timeout(Duration::from_secs(10), crate::rbw_api::unlocked(&args.api))
@@ -468,16 +519,35 @@ async fn assert(
     let origin = req.origin.as_deref().ok_or("No page origin")?;
     let challenge = req.challenge.as_deref().ok_or("No challenge")?;
     ensure_unlocked(node, secret, req, client, args).await?;
+    // An agent names an account; the live view sends the id of the entry picked.
+    let entry = match req.entry.as_deref() {
+        Some(want) if uuid::Uuid::parse_str(want).is_err() => {
+            let found = find(req, args).await?;
+            Some(pick_passkey(
+                found.as_array().map_or(&[][..], Vec::as_slice),
+                want,
+                &req.rp_id,
+            )?)
+        }
+        entry => entry.map(str::to_string),
+    };
     if !args.api.is_empty() {
-        let assertion = crate::rbw_api::assert(
+        let signed = crate::rbw_api::assert(
             &args.api,
-            req.entry.as_deref(),
+            entry.as_deref(),
             &req.rp_id,
             origin,
             challenge,
             &req.allow,
         )
-        .await?;
+        .await;
+        let assertion = match signed {
+            Ok(assertion) => assertion,
+            Err(e) if entry.is_none() => {
+                return Err(several_passkeys(req, args).await.unwrap_or(e))
+            }
+            Err(e) => return Err(e),
+        };
         info!(rp_id = %req.rp_id, "Passkey assertion signed");
         return Ok(assertion);
     }
@@ -491,7 +561,7 @@ async fn assert(
     for id in &req.allow {
         cmd.arg(format!("--allow={id}"));
     }
-    if let Some(entry) = req.entry.as_deref() {
+    if let Some(entry) = entry.as_deref() {
         cmd.args(["--", entry]);
     }
     let out = tokio::time::timeout(
@@ -1123,6 +1193,23 @@ mod tests {
             "fields": ["username", "password"],
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn an_account_picks_one_of_several_passkeys() {
+        let found = [
+            serde_json::json!({ "id": "1", "name": "example.com", "user": "me", "passkey_user": "me" }),
+            serde_json::json!({ "id": "2", "name": "example.com", "user": "bot@example.com", "passkey_user": "bot" }),
+        ];
+        let pick = |want| pick_passkey(&found, want, "example.com");
+        assert_eq!(pick("ME").unwrap(), "1");
+        assert_eq!(pick("bot").unwrap(), "2");
+        assert_eq!(pick("bot@example.com").unwrap(), "2");
+        assert_eq!(pick("2").unwrap(), "2");
+        // The name alone does not tell them apart, and nothing is guessed.
+        assert!(pick("example.com").unwrap_err().contains("bot"));
+        assert!(pick("bo").unwrap_err().contains("me (example.com)"));
+        assert!(pick_passkey(&[], "me", "example.com").is_err());
     }
 
     #[test]

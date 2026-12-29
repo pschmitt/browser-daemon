@@ -472,6 +472,7 @@ impl AppState {
                     session.ws_path.trim_start_matches('/')
                 ),
                 Vec::new(),
+                None,
                 std::time::Instant::now(),
             );
         }

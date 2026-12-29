@@ -718,14 +718,16 @@ fn own_tools_with(
         tools.push(json!({
             "name": "browser_passkey",
             "description": format!(
-                "Sign in with a passkey from the vault: call this before clicking a site's passkey (security key, WebAuthn) sign-in. For the next minutes every passkey request of this browser on the site is signed from the vault and answered in the page, also on pages the sign-in moves on to; nothing secret reaches you. Then click the sign-in button as usual and take a snapshot to see the result. Sites you may sign in to: {}.",
+                "Sign in with a passkey from the vault: call this before clicking a site's passkey (security key, WebAuthn) sign-in. For the next minutes every passkey request of this browser on the site is signed from the vault and answered in the page, also on pages the sign-in moves on to; nothing secret reaches you. Then click the sign-in button as usual and take a snapshot to see the result. When a site has passkeys of several accounts and did not ask for the username first, name the `account`; if a sign-in does not go through, call this again with status=true to see why (it lists the accounts to choose from). Sites you may sign in to: {}.",
                 if allows(passkeys, "*") { "any site with a passkey in the vault".to_string() } else { passkeys.join(", ") }
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "site": { "type": "string", "description": "The site to sign in to (e.g. microsoft.com); default: every allowed site." },
-                    "minutes": { "type": "integer", "minimum": 0, "maximum": 30, "description": "How long to stay ready (default 5; 0 stops)." }
+                    "account": { "type": "string", "description": "Whose passkey to use when the site has several: the username, or the vault entry's name or id." },
+                    "minutes": { "type": "integer", "minimum": 0, "maximum": 30, "description": "How long to stay ready (default 5; 0 stops)." },
+                    "status": { "type": "boolean", "description": "Only report whether it is armed and how the last sign-in went." }
                 },
                 "additionalProperties": false
             },
@@ -939,6 +941,34 @@ fn evaluate_value(result: &Value) -> Result<String, String> {
         ),
         _ => Err("The element did not give a text value".into()),
     }
+}
+
+/// `browser_passkey status=true`, in words.
+fn describe_sign_state(state: &Value) -> String {
+    let armed = if state["armed"] == true {
+        format!(
+            "Passkey sign-ins are armed for {} more seconds{}.",
+            state["seconds_left"],
+            state["account"]
+                .as_str()
+                .map(|a| format!(" (account {a})"))
+                .unwrap_or_default()
+        )
+    } else {
+        "Passkey sign-ins are not armed.".to_string()
+    };
+    let last = &state["last"];
+    let last = if last["ok"] == true {
+        format!(
+            "The last one, on {}, was signed.",
+            last["rp_id"].as_str().unwrap_or("the site")
+        )
+    } else if let Some(e) = last["error"].as_str() {
+        format!("The last one failed: {e}.")
+    } else {
+        "No page has asked for a passkey since.".to_string()
+    };
+    format!("{armed} {last}")
 }
 
 /// The registration state the node reports, as text for the agent: entry, site
@@ -1731,6 +1761,11 @@ impl State {
             .map(|s| s.trim().trim_end_matches('.').to_ascii_lowercase())
             .filter(|s| !s.is_empty());
         let minutes = args["minutes"].as_u64().unwrap_or(5).min(30);
+        let status = args["status"].as_bool().unwrap_or(false);
+        let account = args["account"]
+            .as_str()
+            .map(str::trim)
+            .filter(|a| !a.is_empty());
         let sites: Vec<String> = match site {
             Some(site) if crate::agent_passkeys::site_allowed(&self.allow_passkeys, &site) => {
                 vec![site]
@@ -1757,6 +1792,8 @@ impl State {
             .json(&json!({
                 "sites": if minutes == 0 { Vec::new() } else { sites.clone() },
                 "seconds": minutes * 60,
+                "account": account,
+                "status": status,
             }));
         if let Some(s) = self.secret_for(&child.target.url) {
             req = req.header("X-Browser-Cluster-Secret", s);
@@ -1773,6 +1810,10 @@ impl State {
                 child.target.node,
                 body["error"].as_str().unwrap_or(status.as_str())
             ));
+        }
+        if status {
+            let state: Value = res.json().await.map_err(|e| e.to_string())?;
+            return Ok(describe_sign_state(&state));
         }
         if minutes == 0 {
             return Ok("Passkey sign-ins are no longer answered from the vault.".into());
