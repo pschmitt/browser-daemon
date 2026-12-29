@@ -124,6 +124,10 @@ When a lifetime is requested, the up command also receives
 `BROWSER_DAEMON_EPHEMERAL_TTL_SECONDS` as a decimal number of seconds. Providers
 can use it to set their own maximum lifetime.
 
+A node with a session but without a lifetime is destroyed after it gave no
+answer for an hour. Time during which the coordinator itself has no network does
+not count, and the hour starts over when the coordinator restarts.
+
 While it runs, the up command can say what it is doing: the daemon keeps the
 last line it writes to stderr (colour codes and control characters removed,
 at most 120 characters) as `progress` of the node, which is `starting` until

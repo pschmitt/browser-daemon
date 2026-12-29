@@ -6,6 +6,10 @@ use std::process::Stdio;
 
 const DEFAULT_NODE_TTL: u64 = 7200;
 const MAX_NODE_TTL: u64 = 86400;
+/// A node without an expiry that gives no answer for this long is destroyed.
+const UNREACHABLE_LIMIT: Duration = Duration::from_secs(3600);
+/// How often this node's own network is checked while a node gives no answer.
+const NETWORK_CHECK: Duration = Duration::from_secs(60);
 
 fn validate_ttl(ttl: u64) -> Result<u64, ApiError> {
     if !(60..=MAX_NODE_TTL).contains(&ttl) {
@@ -415,11 +419,66 @@ async fn destroy_owned(state: &AppState, key: Uuid) {
     }
 }
 
+/// Since when an ephemeral node gives no answer. The time only counts while this
+/// node's own network works, and starts over with the daemon.
+struct Contact {
+    last: Instant,
+    checked: Option<Instant>,
+}
+
+impl Contact {
+    fn new(now: Instant) -> Self {
+        Self {
+            last: now,
+            checked: None,
+        }
+    }
+
+    fn check_due(&self, now: Instant) -> bool {
+        self.checked
+            .is_none_or(|at| now.saturating_duration_since(at) >= NETWORK_CHECK)
+    }
+
+    /// No answer, and whether this node's network works: whether to give the node up.
+    fn lost(&mut self, now: Instant, network: bool) -> bool {
+        self.checked = Some(now);
+        if !network {
+            self.last = now;
+        }
+        now.saturating_duration_since(self.last) >= UNREACHABLE_LIMIT
+    }
+}
+
+/// Whether this node can reach anything: one of its peers answers or, without
+/// peers, it has a route to the outside.
+async fn network_works(state: &AppState) -> bool {
+    let peers: Vec<String> = state.peers.read().await.values().cloned().collect();
+    if peers.is_empty() {
+        return [("0.0.0.0:0", "192.0.2.1:9"), ("[::]:0", "[2001:db8::1]:9")]
+            .iter()
+            // Looks the route up; nothing is sent.
+            .any(|(from, to)| {
+                std::net::UdpSocket::bind(from).is_ok_and(|s| s.connect(to).is_ok())
+            });
+    }
+    futures_util::future::join_all(peers.iter().map(|url| {
+        state
+            .http_client
+            .get(format!("{}/health", url.trim_end_matches('/')))
+            .send()
+    }))
+    .await
+    .iter()
+    .any(Result::is_ok)
+}
+
 async fn watch(state: AppState, key: Uuid, initial: Lease) {
     if initial.url.is_empty() || (!initial.standalone && initial.session.is_none()) {
         destroy_owned(&state, key).await;
         return;
     }
+    let mut contact = Contact::new(Instant::now());
+    let mut failing = false;
     loop {
         let Some(lease) = load_lease(&state, key).await else {
             return;
@@ -436,6 +495,29 @@ async fn watch(state: AppState, key: Uuid, initial: Lease) {
             .lease_request(key, state.http_client.get(&url))
             .send()
             .await;
+        let answered = response
+            .as_ref()
+            .is_ok_and(|r| r.status().is_success() || r.status() == StatusCode::NOT_FOUND);
+        // Said once, not with every retry.
+        if answered && failing {
+            info!(node = %lease.id, "Ephemeral node answers again");
+        } else if !answered && !failing {
+            warn!(node = %lease.id, "Cannot inspect ephemeral session; will retry");
+        }
+        failing = !answered;
+        if response.is_ok() {
+            contact = Contact::new(Instant::now());
+        } else if lease.expires_at.is_none() && contact.check_due(Instant::now()) {
+            let network = network_works(&state).await;
+            if contact.lost(Instant::now(), network) {
+                warn!(
+                    node = %lease.id,
+                    minutes = UNREACHABLE_LIMIT.as_secs() / 60,
+                    "Ephemeral node gave no answer for too long; destroying it"
+                );
+                break;
+            }
+        }
         match response {
             Ok(response) if response.status() == StatusCode::NOT_FOUND => break,
             Ok(response) if response.status().is_success() => {
@@ -471,7 +553,7 @@ async fn watch(state: AppState, key: Uuid, initial: Lease) {
                     }
                 }
             }
-            _ => warn!(node = %lease.id, "Cannot inspect ephemeral session; will retry"),
+            _ => {}
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
@@ -969,6 +1051,24 @@ pub(crate) async fn create(
 #[cfg(test)]
 mod ui_tests {
     use super::*;
+
+    #[test]
+    fn a_silent_node_is_given_up_only_while_our_own_network_works() {
+        let t0 = Instant::now();
+        let at = |minutes: u64| t0 + Duration::from_secs(minutes * 60);
+        let mut contact = Contact::new(t0);
+        assert!(contact.check_due(t0));
+        assert!(!contact.lost(t0, true));
+        assert!(!contact.check_due(t0 + Duration::from_secs(2)));
+        assert!(contact.check_due(at(1)));
+        assert!(!contact.lost(at(59), true));
+        assert!(contact.lost(at(60), true));
+        // Cut off ourselves: the time starts over once the network is back.
+        assert!(!contact.lost(at(300), false));
+        assert!(!contact.lost(at(301), true));
+        assert!(!contact.lost(at(359), true));
+        assert!(contact.lost(at(360), true));
+    }
 
     #[test]
     fn progress_lines_lose_colours_and_controls() {
