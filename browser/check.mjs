@@ -1676,3 +1676,53 @@ test('Chromium hooks passkeys when a view-only share gets control', async () => 
   await h.flush();
   assert.equal(hooks(), 1);
 });
+
+test('dashboard pictures are released, and one that failed is tried again', async () => {
+  let now = 1000, answer = {ok: false}, count = 0;
+  const revoked = [];
+  const context = vm.createContext({
+    Date: {now: () => now}, AbortSignal, authHeaders: () => ({}),
+    fetch: async () => { count++; return answer; },
+    URL: {createObjectURL: () => `blob:${count}`, revokeObjectURL: url => revoked.push(url)},
+  });
+  vm.runInContext(pageCode('dashboard.html', 'const PICTURE_RETRY', "// A profile's own picture"), context);
+  const cache = new Map(), flush = () => new Promise(resolve => setImmediate(resolve));
+  const get = key => context.blobPicture(cache, key, '/x', () => {});
+  assert.equal(get('a'), ''); await flush();
+  assert.equal(get('a'), ''); assert.equal(count, 1);
+  now += 60001; answer = {ok: true, blob: async () => ({})};
+  get('a'); await flush();
+  assert.equal(get('a'), 'blob:2');
+  get('b');   // dropped while it loads
+  context.dropPictures(cache, new Set());
+  await flush();
+  assert.deepEqual(revoked, ['blob:2']);
+  assert.equal(cache.size, 0);
+});
+
+test('the dashboard draws the visible section only, and refreshes pictures one round at a time', async () => {
+  const drawn = [], names = ['Sessions', 'Profiles', 'Recordings', 'Nodes', 'Engines', 'Labels', 'ViewActions'];
+  const asked = [];
+  const context = vm.createContext({
+    ...Object.fromEntries(names.map(name => [`render${name}`, () => drawn.push(name)])),
+    view: 'profiles', ov: {}, innerHeight: 100, CSS: {escape: v => v}, URL, shots: new Map(), byKey: {sessions: new Map()},
+    keyOf: {session: s => s}, dashboardSessions: () => ['a', 'b', 'c', 'd', 'e'],
+    document: {hidden: false, querySelector: () => ({getBoundingClientRect: () => ({top: 0, bottom: 10})})},
+  });
+  vm.runInContext(pageCode('dashboard.html', 'function renderView() {', '\n// The node filter lives'), context);
+  vm.runInContext(pageCode('dashboard.html', 'const SHOTS_AT_ONCE', "\n// One card's picture"), context);
+  context.refreshShot = s => new Promise(resolve => asked.push({s, resolve}));
+  context.renderView();
+  assert.deepEqual(drawn, ['Profiles', 'ViewActions']);
+  await context.refreshShots();
+  assert.equal(asked.length, 0);
+  context.view = 'sessions';
+  const round = context.refreshShots();
+  await context.refreshShots();
+  assert.deepEqual(asked.map(a => a.s), ['a', 'b', 'c']);
+  // One that hangs does not hold up the others.
+  for (let i = 1; i < 5; i++) { asked[i].resolve(false); await new Promise(resolve => setImmediate(resolve)); }
+  assert.equal(asked.length, 5);
+  asked[0].resolve(true); await round;
+  assert.equal(drawn.at(-1), 'Sessions');
+});

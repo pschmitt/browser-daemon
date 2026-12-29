@@ -2394,23 +2394,40 @@ function recFavicon(r) {
     .catch(() => { /* the node's icon lookup steps in */ });
   return '';
 }
-// A profile's own picture, fetched the same way (blob URL per picture revision).
-const profIcons = new Map();   // node/profile/rev -> blob URL, or '' while loading or when it failed
+// Pictures kept as blob URLs, one per revision: key -> { url: '' until it is there, retryAt }.
+// One that failed is asked for again after a while.
+const PICTURE_RETRY = 60000;
+function blobPicture(cache, key, url, loaded) {
+  const known = cache.get(key);
+  if (known && (known.url || Date.now() < known.retryAt)) return known.url;
+  const entry = { url: '', retryAt: Infinity };
+  cache.set(key, entry);
+  fetch(url, { headers: authHeaders(), signal: AbortSignal.timeout(20000) })
+    .then((res) => { if (!res.ok) throw new Error(`HTTP ${res.status}`); return res.blob(); })
+    .then((blob) => {
+      if (cache.get(key) !== entry) return;   // dropped meanwhile
+      entry.url = URL.createObjectURL(blob);
+      loaded();
+    })
+    .catch(() => { entry.retryAt = Date.now() + PICTURE_RETRY; });
+  return '';
+}
+function dropPictures(cache, wanted) {
+  for (const [key, { url }] of cache) {
+    if (wanted.has(key)) continue;
+    if (url) URL.revokeObjectURL(url);
+    cache.delete(key);
+  }
+}
+// A profile's own picture, fetched the same way.
+const profIcons = new Map();
+const profIconKey = (p) => `${p.node_name}/${p.key}/${p.icon_rev}`;
 function profIcon(p) {
   if (!p?.icon_rev) return '';
-  const key = `${p.node_name}/${p.key}/${p.icon_rev}`;
-  if (profIcons.has(key)) return profIcons.get(key);
-  profIcons.set(key, '');
-  fetch(api(p.node_name, `/profiles/${enc(p.key)}/icon`), { headers: authHeaders() })
-    .then((res) => (res.ok ? res.blob() : null))
-    .then((blob) => {
-      if (!blob) return;
-      profIcons.set(key, URL.createObjectURL(blob));
-      if (ov) render();
-      if ($('newSessionModal')?.open) renderProfilePicker();
-    })
-    .catch(() => { /* the initials stay */ });
-  return '';
+  return blobPicture(profIcons, profIconKey(p), api(p.node_name, `/profiles/${enc(p.key)}/icon`), () => {
+    if (ov) render();
+    if ($('newSessionModal')?.open) renderProfilePicker();
+  });
 }
 // The profile a session runs, if it has one.
 const profileOfSession = (s) => s.profile
@@ -3806,17 +3823,9 @@ function loadIconSet(set) {
 }
 const lblLocal = () => ov.local_node.name;
 const lblDef = (name) => ov?.labels?.defs?.[name];
-const lblImages = new Map();   // name/updated -> blob URL, or '' while loading
-function lblImage(name) {
-  const key = `${name}/${lblDef(name)?.updated_at}`;
-  if (lblImages.has(key)) return lblImages.get(key);
-  lblImages.set(key, '');
-  fetch(api(lblLocal(), `/labels/${enc(name)}/icon`), { headers: authHeaders() })
-    .then((res) => (res.ok ? res.blob() : null))
-    .then((blob) => { if (!blob) return; lblImages.set(key, URL.createObjectURL(blob)); if (ov) render(); })
-    .catch(() => { /* the tag icon stays */ });
-  return '';
-}
+const lblImages = new Map();
+const lblImageKey = (name) => `${name}/${lblDef(name)?.updated_at}`;
+const lblImage = (name) => blobPicture(lblImages, lblImageKey(name), api(lblLocal(), `/labels/${enc(name)}/icon`), () => { if (ov) render(); });
 // An icon (`{kind: 'mdi' | 'simple-icons', name}`), drawn; the tag until its set is in.
 function lblIconSvg(ic, cls = 'sm') {   // coloured by its parent
   const set = ICON_SETS[ic?.kind];
@@ -3903,7 +3912,6 @@ function renderLabels() {
   if (!ov) return;
   const sec = $('view-labels');
   const usage = lblUsage();
-  setCount('countLabels', usage.size);
   const list = [...usage].map(([name, u]) => ({ name, ...u })).sort((a, b) => a.name.localeCompare(b.name));
   if (!list.length) {
     setStatic(sec, emptyState('tag', 'No labels',
@@ -4284,18 +4292,30 @@ function render() {
     if (url) URL.revokeObjectURL(url);
     recIcons.delete(key);
   }
+  dropPictures(profIcons, new Set([...byKey.profiles.values()].map(profIconKey)));
+  dropPictures(lblImages, new Set(Object.keys(ov.labels?.defs || {}).map(lblImageKey)));
   renderHeader();
   renderPublic();
   updateFavicon(ov.sessions.length);
   renderStats();
-  renderSessions();
+  setCount('countLabels', lblUsage().size);
+  renderView();
+  // Dialogs follow the data as well, whichever section is behind them.
+  renderPrune();
+  renderPruneRec();
+  renderSettings();
   if ($('recordModal').open && recordSession()) fillRecordModal(recordSession());
-  renderProfiles();
-  renderRecordings();
-  renderNodes();
-  renderEngines();
-  renderLabels();
   refreshSheet();
+}
+// The section on screen. The others are drawn when they are opened (setView).
+function renderView() {
+  if (view === 'sessions') renderSessions();
+  else if (view === 'profiles') renderProfiles();
+  else if (view === 'recordings') renderRecordings();
+  else if (view === 'nodes') renderNodes();
+  else if (view === 'engines') renderEngines();
+  else if (view === 'labels') renderLabels();
+  if (view !== 'recordings') renderViewActions([]);
 }
 
 // The node filter lives on the Nodes tab; this shows when one is active (and
@@ -4408,7 +4428,6 @@ const sessHaystack = (s) => [sessName(s), s.profile, nodeLabel(s.node_name), s.e
 // The newest session first; tabs shared from a browser have no age and go last.
 const newestFirst = (a, b) => (!!a._extension - !!b._extension) || a.uptime_seconds - b.uptime_seconds;
 function renderSessions() {
-  renderPrune();
   const grid = $('sessionGrid');
   const all = dashboardSessions().filter(inFilter);
   const words = sessQuery.toLowerCase().split(/\s+/).filter(Boolean);
@@ -4464,40 +4483,52 @@ function showShot(el, key) {
   if (!img) { img = document.createElement('img'); img.alt = ''; box.appendChild(img); }
   if (img.src !== url) img.src = url;
 }
+const SHOTS_AT_ONCE = 3;   // a browser that hangs holds up one of these, not every card
+let shotsRunning = false;
 async function refreshShots() {
-  if (document.hidden || !ov) return;
+  if (shotsRunning || document.hidden || !ov || view !== 'sessions') return;
+  shotsRunning = true;
+  try {
+    const due = dashboardSessions().map((s) => ({ s, el: document.querySelector(`#sessionGrid .scard[data-key="${CSS.escape(keyOf.session(s))}"]`) })).filter(({ el }) => {
+      const r = el?.getBoundingClientRect();
+      return r && r.bottom >= 0 && r.top <= innerHeight;
+    });
+    let frontChanged = false;
+    await Promise.all(Array.from({ length: SHOTS_AT_ONCE }, async () => {
+      for (let next; (next = due.shift());) if (await refreshShot(next.s, next.el)) frontChanged = true;
+    }));
+    for (const [key, url] of shots) {
+      if (!byKey.sessions.has(key)) { URL.revokeObjectURL(url); shots.delete(key); shotPages.delete(key); }
+    }
+    // A picture of another tab than the card names: name that one.
+    if (frontChanged) renderSessions();
+  } finally { shotsRunning = false; }
+}
+// One card's picture; true when it shows another tab than the last one did.
+async function refreshShot(s, el) {
+  const key = keyOf.session(s);
   let frontChanged = false;
-  for (const s of dashboardSessions()) {
-    const key = keyOf.session(s), el = document.querySelector(`.scard[data-key="${CSS.escape(key)}"]`);
-    if (!el) continue;
-    const r = el.getBoundingClientRect();
-    if (r.bottom < 0 || r.top > innerHeight) continue;
-    try {
-      const front = s._extension && (s._extension.tabs.find(t => t.active) || s._extension.tabs[0]);
-      if (s._extension && !front) continue;
-      const res = s._extension
-        ? await fetch(extensionApi(s._extension, '/command'), {method: 'POST', headers: authHeaders({'Content-Type': 'application/json'}), body: JSON.stringify({tab: front.id, action: 'screenshot', params: {}}), signal: AbortSignal.timeout(12000)})
-        : await fetch(api(s.node_name, `/sessions/${enc(s.id)}/screenshot`), {headers: authHeaders(), signal: AbortSignal.timeout(12000)});
-      if (res.status !== 200) continue;
-      const page = s._extension ? String(front.id) : res.headers.get('x-page-id');
-      if (page && shotPages.get(key) !== page) { shotPages.set(key, page); frontChanged = true; }
-      let blob;
-      if (s._extension) {
-        const image = (await res.json()).result;
-        if (!image || !['jpeg', 'png'].includes(image.format) || typeof image.data !== 'string') continue;
-        blob = new Blob([Uint8Array.from(atob(image.data), c => c.charCodeAt(0))], {type: `image/${image.format}`});
-      } else blob = await res.blob();
-      const url = URL.createObjectURL(blob), old = shots.get(key);
-      shots.set(key, url);
-      showShot(el, key);
-      if (old) setTimeout(() => URL.revokeObjectURL(old), 1000);
-    } catch { /* the card stays as it is */ }
-  }
-  for (const [key, url] of shots) {
-    if (!byKey.sessions.has(key)) { URL.revokeObjectURL(url); shots.delete(key); shotPages.delete(key); }
-  }
-  // A picture of another tab than the card names: name that one.
-  if (frontChanged) renderSessions();
+  try {
+    const front = s._extension && (s._extension.tabs.find(t => t.active) || s._extension.tabs[0]);
+    if (s._extension && !front) return false;
+    const res = s._extension
+      ? await fetch(extensionApi(s._extension, '/command'), {method: 'POST', headers: authHeaders({'Content-Type': 'application/json'}), body: JSON.stringify({tab: front.id, action: 'screenshot', params: {}}), signal: AbortSignal.timeout(12000)})
+      : await fetch(api(s.node_name, `/sessions/${enc(s.id)}/screenshot`), {headers: authHeaders(), signal: AbortSignal.timeout(12000)});
+    if (res.status !== 200) return false;
+    const page = s._extension ? String(front.id) : res.headers.get('x-page-id');
+    if (page && shotPages.get(key) !== page) { shotPages.set(key, page); frontChanged = true; }
+    let blob;
+    if (s._extension) {
+      const image = (await res.json()).result;
+      if (!image || !['jpeg', 'png'].includes(image.format) || typeof image.data !== 'string') return frontChanged;
+      blob = new Blob([Uint8Array.from(atob(image.data), c => c.charCodeAt(0))], {type: `image/${image.format}`});
+    } else blob = await res.blob();
+    const url = URL.createObjectURL(blob), old = shots.get(key);
+    shots.set(key, url);
+    showShot(el, key);
+    if (old) setTimeout(() => URL.revokeObjectURL(old), 1000);
+  } catch { /* the card stays as it is */ }
+  return frontChanged;
 }
 setInterval(refreshShots, 10000);
 setTimeout(refreshShots, 1500);
@@ -4711,7 +4742,6 @@ function selectedListed() {
 }
 
 function renderRecordings() {
-  renderPruneRec();
   const sec = $('view-recordings');
   const all = visibleRecordings();
   const list = listedRecordings().sort((a, b) => b.started_at_secs - a.started_at_secs);
@@ -4894,7 +4924,8 @@ function setView(v) {
   $('subViews').hidden = group !== 'mesh';
   document.querySelectorAll('#subViews button').forEach((b) => { b.classList.toggle('on', b.dataset.view === v); b.setAttribute('aria-selected', String(b.dataset.view === v)); });
   renderSecTitle();
-  renderViewActions();
+  if (ov) renderView(); else renderViewActions([]);
+  if (v === 'sessions') refreshShots();
   if (!modalStack.length) scrollTo({ top: 0 });
 }
 
@@ -9442,7 +9473,7 @@ connectOverviewWs();
 (function pollLoop() {
   setTimeout(async () => { await refreshData(); pollLoop(); }, pollFailures ? backoff(pollFailures) : 5000);
 })();
-setInterval(() => { if (ov) { renderProfiles(); renderRecordings(); } }, 60000);   // keep relative times fresh
+setInterval(() => { if (ov && (view === 'profiles' || view === 'recordings')) renderView(); }, 60000);   // keep relative times fresh
 </script>
 <script src="/assets/pairing.js"></script>
 </body>
