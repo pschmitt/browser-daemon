@@ -1520,3 +1520,80 @@ test('the live view leaves what the AI agent caused to the agent', async () => {
   assert.deepEqual(asked, ['c']);
   context.clearAgentNotes();
 });
+
+// `code` from one of the pages, with stand-ins for what it uses.
+const pageCode = (file, from, to) => {
+  const html = readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
+  const start = html.indexOf(from), end = html.indexOf(to, start);
+  assert.ok(start >= 0 && end > start, `${file}: ${from}`);
+  return html.slice(start, end);
+};
+const cdpCalls = (h, method) => h.calls.filter(c => c[0] === 'cdp' && c[2] === method);
+const relayed = (s, id) => s.sent.find(m => m.type === 'cdp_result' && m.id === id);
+
+test('viewers of a tab share its screencast: it ends with the last of them', async () => {
+  const h = harness(); const s = await h.pair();
+  await h.message({type: 'share', tabs: [1], control: false});
+  await h.flush();
+  let id = 0;
+  const ask = async (channel, method, params = {}) => { s.receive({type: 'cdp', channel, tab: 1, id: ++id, method, params}); await h.flush(); return id; };
+  await ask('a', 'Page.startScreencast', {format: 'jpeg', quality: 80, maxWidth: 1600, maxHeight: 500});
+  await ask('b', 'Page.startScreencast', {format: 'jpeg', quality: 60, maxWidth: 400, maxHeight: 900});
+  const last = cdpCalls(h, 'Page.startScreencast').at(-1)[3];
+  assert.deepEqual([last.maxWidth, last.maxHeight, last.quality], [1600, 900, 80]);
+  const stops = cdpCalls(h, 'Page.stopScreencast').length;
+  assert.ok(relayed(s, await ask('b', 'Page.stopScreencast')).result);
+  assert.equal(cdpCalls(h, 'Page.stopScreencast').length, stops);
+  // The other one only disappears.
+  s.receive({type: 'cdp_close', channel: 'a', tab: 1}); await h.flush();
+  assert.equal(cdpCalls(h, 'Page.stopScreencast').length, stops + 1);
+  // The next viewer is alone again, with its own size.
+  await ask('c', 'Page.startScreencast', {format: 'jpeg', quality: 60, maxWidth: 400, maxHeight: 900});
+  assert.equal(cdpCalls(h, 'Page.startScreencast').at(-1)[3].maxWidth, 400);
+  assert.equal(cdpCalls(h, 'Page.stopScreencast').length, stops + 1);
+});
+
+test('a viewer that leaves before its screencast starts is not counted', async () => {
+  const h = harness(); const s = await h.pair();
+  await h.message({type: 'share', tabs: [1], control: false});
+  await h.flush();
+  const get = h.api.tabs.get;
+  let release;
+  h.api.tabs.get = id => new Promise(resolve => { release = () => resolve(get(id)); });
+  s.receive({type: 'cdp', channel: 'gone', tab: 1, id: 1, method: 'Page.startScreencast', params: {}});
+  await h.flush();
+  s.receive({type: 'cdp_close', channel: 'gone', tab: 1});
+  h.api.tabs.get = get;
+  release(); await h.flush();
+  assert.ok(relayed(s, 1).error);
+  assert.equal(cdpCalls(h, 'Page.startScreencast').length, 0);
+});
+
+test('Firefox applies input in order, and one that hangs does not block the tab', async () => {
+  const h = harness(true); const s = await h.pair();
+  await h.message({type: 'share', tabs: [1], control: true});
+  await h.flush();
+  const timers = [];
+  h.context.setTimeout = (fn, ms) => { timers.push({fn, ms}); return timers.length; };
+  const executeScript = h.api.scripting.executeScript;
+  const actions = () => h.calls.filter(c => c[0] === 'script' && ['pointerMove', 'scroll', 'type'].includes(c[1].args?.[0])).map(c => c[1].args);
+  let hang = true;
+  h.api.scripting.executeScript = args => hang ? new Promise(() => {}) : executeScript(args);
+  const input = (id, method, params) => s.receive({type: 'cdp', channel: 'view', tab: 1, id, method, params});
+  input(1, 'Input.dispatchMouseEvent', {type: 'mouseMoved', x: 1, y: 1});
+  await h.flush();
+  input(2, 'Input.dispatchMouseEvent', {type: 'mouseMoved', x: 2, y: 2});
+  input(3, 'Input.dispatchMouseEvent', {type: 'mouseMoved', x: 3, y: 3});
+  input(4, 'Input.dispatchMouseEvent', {type: 'mouseWheel', x: 3, y: 3, deltaX: 0, deltaY: 10});
+  input(5, 'Input.dispatchMouseEvent', {type: 'mouseWheel', x: 3, y: 3, deltaX: 0, deltaY: 20});
+  input(6, 'Input.insertText', {text: 'hi'});
+  await h.flush();
+  assert.equal(actions().length, 0);
+  hang = false;
+  timers.find(t => t.ms === 5000).fn();
+  for (let i = 0; i < 10; i++) await h.flush();
+  assert.deepEqual(actions().map(a => a[0]), ['pointerMove', 'scroll', 'type']);
+  assert.equal(actions()[0][1].x, 3);
+  assert.equal(actions()[1][1].deltaY, 30);
+  for (const id of [2, 3, 4, 5, 6]) assert.ok(relayed(s, id).result, `input ${id}`);
+});

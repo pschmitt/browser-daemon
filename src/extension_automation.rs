@@ -359,10 +359,7 @@ impl Facade {
         if let Some(s) = self.sessions.remove(session) {
             self.node.channels.lock().unwrap().remove(&s.channel);
             self.node.notify_client_presence();
-            let _ = self
-                .node
-                .outbound
-                .try_send(json!({"type": "cdp_close", "channel": s.channel, "tab": s.tab}));
+            super::close_channel(&self.node, s.channel, s.tab);
         }
     }
 

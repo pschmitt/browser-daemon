@@ -1835,10 +1835,7 @@ async fn relay(node: &Arc<Node>, tab: u32, ws: &mut WebSocket) {
         fn drop(&mut self) {
             self.0.channels.lock().unwrap().remove(&self.1);
             self.0.notify_client_presence();
-            let _ = self
-                .0
-                .outbound
-                .try_send(json!({"type": "cdp_close", "channel": self.1, "tab": self.2}));
+            close_channel(&self.0, self.1, self.2);
         }
     }
     let _open = Open(node.clone(), channel, tab);
@@ -1873,6 +1870,18 @@ async fn relay(node: &Arc<Node>, tab: u32, ws: &mut WebSocket) {
                 }
             }
         }
+    }
+}
+
+/// Tells the browser that a viewer left. It counts the viewers of a tab, so this
+/// waits for room in a full queue instead of getting lost.
+fn close_channel(node: &Node, channel: Uuid, tab: u32) {
+    let message = json!({"type": "cdp_close", "channel": channel, "tab": tab});
+    if let Err(mpsc::error::TrySendError::Full(message)) = node.outbound.try_send(message) {
+        let outbound = node.outbound.clone();
+        tokio::spawn(async move {
+            let _ = outbound.send(message).await;
+        });
     }
 }
 
@@ -1952,7 +1961,7 @@ async fn feed(
                 if want != tab || !registered {
                     if let Some(old) = tab.filter(|_| want != tab) {
                         node.channels.lock().unwrap().remove(&channel);
-                        let _ = node.outbound.try_send(json!({"type": "cdp_close", "channel": channel, "tab": old}));
+                        close_channel(&node, channel, old);
                     }
                     tab = want;
                     if let Some(t) = tab {
@@ -2006,9 +2015,7 @@ async fn feed(
     }
     if node.channels.lock().unwrap().remove(&channel).is_some() {
         if let Some(t) = tab {
-            let _ = node
-                .outbound
-                .try_send(json!({"type": "cdp_close", "channel": channel, "tab": t}));
+            close_channel(&node, channel, t);
         }
     }
     // The browser went away: the recording ends with it.
@@ -2137,19 +2144,19 @@ mod tests {
             "/connect",
             axum::routing::get(move |headers: HeaderMap, upgrade: WebSocketUpgrade| {
                 let broker = handler_broker.clone();
+                let handshake = broker.handshakes.clone().try_acquire_owned().unwrap();
                 async move {
                     let origin = headers.get("origin").unwrap().to_str().unwrap().to_string();
                     upgrade.on_upgrade(move |mut ws| async move {
                         let peers = Arc::new(tokio::sync::RwLock::new(HashMap::new()));
+                        let ops = ProxyOps::none();
                         let _ =
                             serve(&broker, handshake, &[], &peers, &origin, &mut ws, &ops).await;
                         let _ = ws.close().await;
-                let handshake = broker.handshakes.clone().try_acquire_owned().unwrap();
                     })
                 }
             }),
         );
-                        let ops = ProxyOps::none();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -2157,13 +2164,6 @@ mod tests {
         });
         let hello =
             json!({"code": code, "name": "Test browser", "browser": "chromium"}).to_string();
-        // Wrong origin cannot consume a legitimate pairing code.
-        let mut bad = format!("ws://{address}/connect")
-            .into_client_request()
-            .unwrap();
-        bad.headers_mut()
-            .insert("origin", "chrome-extension://wrong".parse().unwrap());
-        let (mut wrong, _) = tokio_tungstenite::connect_async(bad).await.unwrap();
         // Sockets that say nothing take no browser's slot, and a node without a
         // free slot leaves the code alone.
         let mut quiet = Vec::new();
@@ -2194,6 +2194,13 @@ mod tests {
         assert!(receive_json(&mut refused).await.is_none());
         assert_eq!(broker.pairs.lock().unwrap().len(), 1);
         drop(full);
+        // Wrong origin cannot consume a legitimate pairing code.
+        let mut bad = format!("ws://{address}/connect")
+            .into_client_request()
+            .unwrap();
+        bad.headers_mut()
+            .insert("origin", "chrome-extension://wrong".parse().unwrap());
+        let (mut wrong, _) = tokio_tungstenite::connect_async(bad).await.unwrap();
         wrong.send(Wire::Text(hello.clone().into())).await.unwrap();
         assert!(receive_json(&mut wrong).await.is_none());
         assert_eq!(broker.pairs.lock().unwrap().len(), 1);
@@ -2210,6 +2217,7 @@ mod tests {
         let registered = receive_json(&mut ws).await.unwrap();
         assert_eq!(registered["type"], "registered");
         assert_eq!(broker.nodes.lock().unwrap().len(), 1);
+        assert_eq!(broker.slots.available_permits(), MAX_NODES - 1);
         assert!(broker.pairs.lock().unwrap().is_empty());
         let (mut replay, _) = tokio_tungstenite::connect_async(request).await.unwrap();
         replay.send(Wire::Text(hello.into())).await.unwrap();
@@ -2217,7 +2225,6 @@ mod tests {
         ws.send(Wire::Text(json!({"type": "tabs", "tabs": [{"id": 7, "title": "Example", "url": "https://example.org/", "control": false}]}).to_string().into())).await.unwrap();
         ws.send(Wire::Text(json!({"type": "heartbeat"}).to_string().into()))
             .await
-        assert_eq!(broker.slots.available_permits(), MAX_NODES - 1);
             .unwrap();
         assert_eq!(receive_json(&mut ws).await.unwrap()["type"], "heartbeat");
         let id = Uuid::parse_str(registered["id"].as_str().unwrap()).unwrap();
@@ -2296,13 +2303,6 @@ mod tests {
         server.abort();
     }
 
-    #[test]
-    fn offline_remembered_browsers_are_forgotten_after_the_timeout() {
-        let dir = std::env::temp_dir().join(format!("browser-keys-{}", Uuid::new_v4()));
-        let path = dir.join("browser-keys.json");
-        let now = auth::now();
-        let record = |last_seen| Remembered {
-            id: Uuid::new_v4(),
     #[tokio::test]
     async fn a_replaced_connection_keeps_the_new_ones_proxy_choice() {
         use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message as Wire};
@@ -2403,6 +2403,13 @@ mod tests {
         assert!(still_allowed(&tabs, 3, "close", false));
     }
 
+    #[test]
+    fn offline_remembered_browsers_are_forgotten_after_the_timeout() {
+        let dir = std::env::temp_dir().join(format!("browser-keys-{}", Uuid::new_v4()));
+        let path = dir.join("browser-keys.json");
+        let now = auth::now();
+        let record = |last_seen| Remembered {
+            id: Uuid::new_v4(),
             origin: "chrome-extension://abc".into(),
             name: "laptop".into(),
             browser: "chromium".into(),

@@ -29,6 +29,38 @@ function castState(tab) {
   if (!screencasts.has(tab)) screencasts.set(tab, {inflight: 0, pending: null});
   return screencasts.get(tab);
 }
+// Every viewer of a tab shares its one debugger session, so its one screencast:
+// tab -> channel -> what that viewer asked for. It ends with the last of them.
+const castViewers = new Map();
+async function startScreencast(tab, channel, params) {
+  const viewers = castViewers.get(tab) || new Map();
+  castViewers.set(tab, viewers);
+  // One that runs (or that a reload left "active" without frames) must end first.
+  if (viewers.size) void cdp(tab, 'Page.stopScreencast', {}).catch(() => {});
+  viewers.set(channel, params);
+  screencasts.delete(tab);
+  // Large enough for each of them; no bound when one asked for none.
+  const merged = {...params};
+  for (const name of ['maxWidth', 'maxHeight', 'quality']) {
+    const values = [...viewers.values()].map(p => p[name]);
+    if (values.every(Number.isFinite)) merged[name] = Math.max(...values); else delete merged[name];
+  }
+  try { return await cdp(tab, 'Page.startScreencast', merged); }
+  catch (error) { if (viewers.get(channel) === params) viewers.delete(channel); throw error; }
+}
+// Whether someone else still watches, so the screencast has to go on.
+function leaveScreencast(tab, channel) {
+  const viewers = castViewers.get(tab);
+  viewers?.delete(channel);
+  const cast = screencasts.get(tab);
+  if (!viewers?.size) { castViewers.delete(tab); screencasts.delete(tab); return false; }
+  // Frames the leaving viewer did not acknowledge no longer count.
+  if (cast) {
+    cast.inflight = 0;
+    if (cast.pending) { const frame = cast.pending; cast.pending = null; cast.inflight++; sendEvent(tab, 'Page.screencastFrame', frame); }
+  }
+  return true;
+}
 // By default every tab is shared (all: true), with the remote control choice.
 // Without that, chosen tabs are, and new ones join if autoShare.
 // follow: the tab a live view switches to comes to the front here as well.
@@ -687,6 +719,8 @@ async function detach(tab) {
   for (const [channel, owner] of automations) if (owner === tab) automations.delete(channel);
   leftovers.delete(tab);
   hooked.delete(tab);
+  castViewers.delete(tab);
+  screencasts.delete(tab);
   if (!attached.delete(tab)) return;
   try { await api.debugger.detach({tabId: tab}); } catch { /* Already closed/detached. */ }
 }
@@ -909,6 +943,7 @@ async function stop(reason = 'Disconnected', retry = false) {
   published = [];
   for (const channel of casts.keys()) stopCast(channel);
   channels.clear();
+  castViewers.clear();
   for (const tab of mediaAudio.keys()) stopTabAudio(tab);
   for (const tab of fileTabs.keys()) stopFileTab(tab);
   disconnectNative();
@@ -2038,15 +2073,60 @@ async function execute(command) {
 
 // The live view's CDP socket, relayed by the daemon. Chromium answers from the
 // tab's debugger; Firefox emulates the subset the view uses (see `shim`).
-async function relayCdp(message, connection, currentGeneration, queued = false) {
-  const fileState = fileTabs.get(message.tab);
-  if (!queued && message.method?.startsWith('Input.') && fileState?.channels.has(message.channel)) {
-    fileState.inputSerial = (fileState.inputSerial || Promise.resolve())
-      .then(() => relayCdp(message, connection, currentGeneration, true)).catch(() => {});
+async function relayCdp(message, connection, currentGeneration, relay = null) {
+  const queued = relay !== null;
+  if (!queued) relays.add(relay = {channel: message.channel, closed: false});
+  // Chromium's debugger keeps the order itself, except while files are armed first.
+  if (!queued && typeof message.method === 'string' && message.method.startsWith('Input.') &&
+      (!chromium || fileTabs.get(message.tab)?.channels.has(message.channel))) {
+    queueInput(message, connection, currentGeneration, relay);
     return;
   }
   const {channel, tab, id, method} = message;
   const params = message.params || {};
+// Requests of live views that are being answered, to know when their viewer left.
+const relays = new Set();
+// Input takes effect in the order it came, per tab. An input that hangs holds up
+// the next ones for this long at most.
+const INPUT_WAIT = 5000;
+const inputQueues = new Map();
+// Input that a slow page may get in one piece while it waits its turn: the pointer's
+// newest place, and scrolling.
+function mergeKind({method, params}) {
+  if (method !== 'Input.dispatchMouseEvent') return null;
+  if (params?.type === 'mouseMoved' && !params.buttons && (params.button || 'none') === 'none') return 'move';
+  return params?.type === 'mouseWheel' ? `wheel ${params.modifiers || 0}` : null;
+}
+function queueInput(message, connection, currentGeneration, relay) {
+  const {tab} = message;
+  const queue = inputQueues.get(tab) || {tail: Promise.resolve(), last: null};
+  inputQueues.set(tab, queue);
+  const entry = {message, kind: mergeKind(message), state: 'waiting'};
+  const before = queue.last;
+  if (entry.kind && before?.state === 'waiting' && before.kind === entry.kind) {
+    before.state = 'merged';
+    if (entry.kind !== 'move') {
+      const sum = name => (before.message.params[name] || 0) + (message.params[name] || 0);
+      entry.message = {...message, params: {...message.params, deltaX: sum('deltaX'), deltaY: sum('deltaY')}};
+    }
+  }
+  queue.last = entry;
+  queue.tail = queue.tail.then(() => {
+    if (currentGeneration !== generation) return;
+    if (entry.state === 'merged') {
+      if (socket === connection) connection.send(JSON.stringify({type: 'cdp_result', channel: message.channel, id: message.id, result: {}}));
+      return;
+    }
+    entry.state = 'running';
+    let timer;
+    const late = new Promise(resolve => { timer = setTimeout(resolve, INPUT_WAIT); });
+    return Promise.race([relayCdp(entry.message, connection, currentGeneration, relay), late]).finally(() => clearTimeout(timer));
+  }).catch(() => {}).then(() => {
+    relays.delete(relay);
+    if (queue.last === entry && inputQueues.get(tab) === queue) inputQueues.delete(tab);
+  });
+}
+
   // A CDP client's session (Playwright via the daemon): the automation set, Chromium only.
   const automation = message.automation === true && chromium;
   const reply = value => {
@@ -2065,7 +2145,10 @@ async function relayCdp(message, connection, currentGeneration, queued = false) 
     if ((method === 'Page.navigate' || method === 'Fetch.continueRequest') && params.url !== undefined && !safeURL(params.url)) {
       throw new ShimError('Local services and daemon pages cannot be opened remotely.');
     }
-    channels.set(channel, tab);
+    // Its viewer may have left meanwhile: input still counts, but nothing may start
+    // for it, or watch the tab in its name, that no close would ever end.
+    if (relay.closed && !method.startsWith('Input.')) throw new ShimError('The viewer left.');
+    if (!relay.closed) channels.set(channel, tab);
     if (fileMethods.has(method)) {
       const result = await fileCommand(tab, channel, method, params);
       if (shared.get(tab) !== grant || grant.paused || !grant.control) throw new ShimError('File sharing ended.');
@@ -2084,7 +2167,7 @@ async function relayCdp(message, connection, currentGeneration, queued = false) 
       reply({result: {}});
       return;
     }
-    if (automation) automations.set(channel, tab);
+    if (automation && !relay.closed) automations.set(channel, tab);
     if (chromium && method === 'Page.screencastFrameAck') {
       // The browser had its acknowledgement already: this one frees a slot.
       const cast = castState(tab);
@@ -2099,8 +2182,9 @@ async function relayCdp(message, connection, currentGeneration, queued = false) 
       reply({result: {}});
       return;
     }
-    if (chromium && (method === 'Page.startScreencast' || method === 'Page.stopScreencast')) screencasts.delete(tab);
-    const result = chromium ? await cdp(tab, method, params) : await shim(tab, channel, method, params);
+    if (chromium && method === 'Page.stopScreencast' && leaveScreencast(tab, channel)) { reply({result: {}}); return; }
+    const result = !chromium ? await shim(tab, channel, method, params)
+      : method === 'Page.startScreencast' ? await startScreencast(tab, channel, params) : await cdp(tab, method, params);
     if (automation) leftBehind(tab, method, params, result);
     if (automation && method === 'Fetch.disable') await resumeFileNetwork(tab);
     // Never return data after local unsharing, pausing or replacement of a grant.
@@ -2121,6 +2205,8 @@ function leftBehind(tab, method, params, result) {
   leftovers.set(tab, left);
   if (method === 'Page.addScriptToEvaluateOnNewDocument' && result?.identifier) left.scripts.add(result.identifier);
   if (method === 'Runtime.addBinding' && params.name && params.name !== '__bdPasskey') left.bindings.add(params.name);
+  } finally {
+    relays.delete(relay);
 }
 const RESETS = [
   ['Fetch.disable', {}], ['Network.setExtraHTTPHeaders', {headers: {}}], ['Network.setCacheDisabled', {cacheDisabled: false}],
@@ -2153,10 +2239,10 @@ function closeChannel(channel) {
   touchAgentTab(tab);
   if (automations.delete(channel) && ![...automations.values()].includes(tab)) void resetAutomation(tab);
   stopCast(channel);
-  screencasts.delete(tab);
   // Stop encoding frames nobody watches.
-  if (chromium && attached.has(tab) && ![...channels.values()].includes(tab)) {
+  if (chromium && castViewers.has(tab) && !leaveScreencast(tab, channel) && attached.has(tab)) {
     api.debugger.sendCommand({tabId: tab}, 'Page.stopScreencast', {}).catch(() => {});
+  for (const relay of relays) if (relay.channel === channel) relay.closed = true;
   }
 }
 function sendEvent(tab, method, params, channel) {
@@ -3107,6 +3193,8 @@ api.commands?.onCommand.addListener((command, tab) => {
 });
 void badge();
 // Whatever the last run left in the browser's proxy settings is stale: this
+  castViewers.delete(source.tabId);
+  screencasts.delete(source.tabId);
 // worker holds no connection yet (the proxy returns once it has one).
 void proxyReady.then(() => { ensureProxyListeners(); return clearBrowserProxy(); }).catch(() => {});
 buildTabMenu();
