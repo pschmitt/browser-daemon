@@ -117,6 +117,37 @@ pub struct LiveFrame {
 
 type LiveSlot = Arc<Mutex<Option<(Instant, Arc<LiveFrame>)>>>;
 
+/// A picture of a shared browser's tab.
+struct TabFrame {
+    data: Vec<u8>,
+    content_type: &'static str,
+}
+
+/// When a shared tab was last asked for a picture, and the latest one it gave.
+type TabSlot = Arc<Mutex<Option<(Instant, Option<Arc<TabFrame>>)>>>;
+/// A slot nobody asked for this long is dropped.
+const TAB_SLOT_KEPT: Duration = Duration::from_secs(10);
+
+/// The tab's picture: the one in the slot while it is fresh, else what `shoot`
+/// gives, else the last one. Many viewers cost one capture, also when it fails.
+async fn tab_picture(
+    slot: &TabSlot,
+    shoot: impl std::future::Future<Output = Option<TabFrame>>,
+) -> Option<Arc<TabFrame>> {
+    let mut latest = slot.lock().await;
+    if let Some((at, frame)) = latest.as_ref() {
+        if at.elapsed() < LIVE_FRESH {
+            return frame.clone();
+        }
+    }
+    let frame = match shoot.await {
+        Some(frame) => Some(Arc::new(frame)),
+        None => latest.as_ref().and_then(|(_, f)| f.clone()),
+    };
+    *latest = Some((Instant::now(), frame.clone()));
+    frame
+}
+
 pub struct Store {
     path: PathBuf,
     shares: std::sync::RwLock<HashMap<Uuid, Share>>,
@@ -124,6 +155,9 @@ pub struct Store {
     write: Mutex<()>,
     /// The latest live picture per shared session.
     live: std::sync::Mutex<HashMap<Uuid, LiveSlot>>,
+    /// The latest picture per tab of a shared browser, by its grant: a browser
+    /// shared again starts without pictures.
+    tabs: std::sync::Mutex<HashMap<(Uuid, u32), TabSlot>>,
     /// Who watches a shared session through its link: each share page's own
     /// random id (`X-Share-Viewer`) and when it last fetched a picture.
     watchers: std::sync::Mutex<HashMap<Uuid, HashMap<String, Instant>>>,
@@ -144,6 +178,7 @@ impl Store {
             shares: std::sync::RwLock::new(shares.into_iter().map(|s| (s.id, s)).collect()),
             write: Mutex::new(()),
             live: std::sync::Mutex::default(),
+            tabs: std::sync::Mutex::default(),
             watchers: std::sync::Mutex::default(),
         }
     }
@@ -340,6 +375,24 @@ impl Store {
             .entry(session)
             .or_default()
             .clone()
+    }
+
+    fn tab_slot(&self, grant: Uuid, tab: u32) -> TabSlot {
+        let mut tabs = self.tabs.lock().unwrap();
+        // One in use is locked or held elsewhere.
+        tabs.retain(|_, slot| {
+            Arc::strong_count(slot) > 1
+                || slot.try_lock().is_ok_and(|s| {
+                    s.as_ref()
+                        .is_some_and(|(at, _)| at.elapsed() < TAB_SLOT_KEPT)
+                })
+        });
+        tabs.entry((grant, tab)).or_default().clone()
+    }
+
+    /// The pictures of a shared browser are outdated: somebody acted on it.
+    fn forget_tabs(&self, grant: Uuid) {
+        self.tabs.lock().unwrap().retain(|(g, _), _| *g != grant);
     }
 }
 
@@ -1156,39 +1209,48 @@ async fn extension_frame(state: &AppState, share: &Share, selected: Option<&str>
     let Some(tab) = tab else {
         return StatusCode::NO_CONTENT.into_response();
     };
-    let Ok(result) = state
-        .extensions
-        .public_command(
-            share.target,
-            grant,
-            tab.id,
-            "screenshot",
-            serde_json::json!({}),
-        )
-        .await
-    else {
-        return not_found();
-    };
+    let slot = state.shares.tab_slot(grant, tab.id);
+    let frame = tab_picture(&slot, async {
+        let result = state
+            .extensions
+            .public_command(
+                share.target,
+                grant,
+                tab.id,
+                "screenshot",
+                serde_json::json!({}),
+            )
+            .await
+            .ok()?;
+        Some(TabFrame {
+            data: base64::engine::general_purpose::STANDARD
+                .decode(result["data"].as_str()?)
+                .ok()?,
+            content_type: if result["format"] == "png" {
+                "image/png"
+            } else {
+                "image/jpeg"
+            },
+        })
+    })
+    .await;
+    // Only the picture is shared: this link and the tab must still be, now.
     if state.shares.by_token(&share.token).is_none() {
         return not_found();
     }
-    let Some(data) = result["data"].as_str() else {
-        return StatusCode::NO_CONTENT.into_response();
+    let Some((browser, _)) = state.extensions.public_browser(share.target, Some(grant)) else {
+        return not_found();
     };
-    let Ok(jpeg) = base64::engine::general_purpose::STANDARD.decode(data) else {
+    let tab = browser.tabs.iter().find(|t| t.id == tab.id);
+    let (Some(frame), Some(tab)) = (frame, tab) else {
         return StatusCode::NO_CONTENT.into_response();
-    };
-    let content_type = if result["format"] == "png" {
-        "image/png"
-    } else {
-        "image/jpeg"
     };
     let mut response = (
         [
-            (header::CONTENT_TYPE, content_type),
+            (header::CONTENT_TYPE, frame.content_type),
             (header::CACHE_CONTROL, "no-store"),
         ],
-        jpeg,
+        frame.data.clone(),
     )
         .into_response();
     for (key, value) in [
@@ -1263,11 +1325,13 @@ async fn extension_input(
         Input::Close { .. } => ("close", serde_json::json!({})),
         _ => ("publicInput", serde_json::to_value(ev).unwrap_or_default()),
     };
-    match state
+    let done = state
         .extensions
         .public_command(share.target, grant, tab.id, action, params)
-        .await
-    {
+        .await;
+    // The next picture shows the effect.
+    state.shares.forget_tabs(grant);
+    match done {
         Ok(_) => Json(serde_json::json!({"ok":true})).into_response(),
         Err(error) => error.into_response(),
     }
@@ -1509,6 +1573,46 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = Store::load(&dir.path().join("shares.json"));
         (dir, s)
+    }
+
+    #[tokio::test]
+    async fn many_viewers_of_a_shared_tab_cost_one_picture() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (_dir, s) = store();
+        let (grant, shots) = (Uuid::new_v4(), AtomicUsize::new(0));
+        let view = |slot: TabSlot, ok: bool| {
+            let shots = &shots;
+            async move {
+                tab_picture(&slot, async {
+                    let n = shots.fetch_add(1, Ordering::Relaxed);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    ok.then(|| TabFrame {
+                        data: vec![n as u8],
+                        content_type: "image/jpeg",
+                    })
+                })
+                .await
+                .map(|f| f.data.clone())
+            }
+        };
+        let all = futures_util::future::join_all((0..50).map(|_| view(s.tab_slot(grant, 1), true)));
+        assert!(all.await.iter().all(|f| *f == Some(vec![0])));
+        assert_eq!(shots.load(Ordering::Relaxed), 1);
+        // Another tab, and the same one shared anew, have pictures of their own.
+        assert_eq!(view(s.tab_slot(grant, 2), true).await, Some(vec![1]));
+        assert_eq!(
+            view(s.tab_slot(Uuid::new_v4(), 1), true).await,
+            Some(vec![2])
+        );
+        // An input makes the next one new.
+        s.forget_tabs(grant);
+        assert_eq!(view(s.tab_slot(grant, 1), true).await, Some(vec![3]));
+        // A failure shows the last picture, and is not repeated for every viewer.
+        tokio::time::sleep(LIVE_FRESH).await;
+        for _ in 0..3 {
+            assert_eq!(view(s.tab_slot(grant, 1), false).await, Some(vec![3]));
+        }
+        assert_eq!(shots.load(Ordering::Relaxed), 5);
     }
 
     #[test]
