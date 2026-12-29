@@ -49,7 +49,11 @@ pub async fn bridge_websockets(
     let (mut server_tx, mut server_rx) = server_ws.split();
     let alias = std::sync::Mutex::new(ContextAlias::default());
     let targets = std::sync::Mutex::new(TargetMap::default());
-    let visibility = Visibility::new(frame_source.port);
+    // Ends with this connection: the sender goes with it.
+    let (tap, tapped) = tokio::sync::watch::channel(None);
+    if let Some(ref tx) = frame_tx {
+        tokio::spawn(record_tapped(tapped, tx.clone(), frame_source));
+    }
     let ownership_tap = std::sync::Mutex::new(OwnershipTap::default());
 
     let client_to_server = async {
@@ -163,32 +167,14 @@ pub async fn bridge_websockets(
             if let (Some(ref tx), ServerMsg::Text(ref text)) = (&frame_tx, &msg) {
                 let s = text.as_str();
                 if s.contains("\"Page.screencastFrame\"") {
-                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(s) {
-                        if val.get("method").and_then(|v| v.as_str())
-                            == Some("Page.screencastFrame")
-                        {
-                            if let Some(data) = val.pointer("/params/data").and_then(|v| v.as_str())
-                            {
-                                // Only the tab in front is recorded: a screencast of a
-                                // background tab (Playwright pages, a second handoff
-                                // view) would show the wrong picture. A frame whose
-                                // page cannot be told is kept.
-                                let page = frame_source.page.clone().or_else(|| {
-                                    targets.lock().unwrap().target_of(&val).map(str::to_string)
-                                });
-                                let show = match page {
-                                    Some(ref id) => visibility.is_visible(id).await,
-                                    None => true,
-                                };
-                                if show {
-                                    let _ = tx.send(ProxyRecordingFrame {
-                                        url: current_url.clone(),
-                                        title: current_title.clone(),
-                                        data: data.to_string(),
-                                    });
-                                }
-                            }
-                        }
+                    // Unpacked by a task of its own: the client's copy does not wait.
+                    if tx.wants_frame() {
+                        tap.send_replace(Some(TappedFrame {
+                            text: text.clone(),
+                            url: current_url.clone(),
+                            title: current_title.clone(),
+                            targets: targets.lock().unwrap().clone(),
+                        }));
                     }
                 } else if s.contains("\"Page.frameNavigated\"") {
                     if let Ok(val) = serde_json::from_str::<serde_json::Value>(s) {
@@ -240,6 +226,56 @@ pub async fn bridge_websockets(
     tokio::select! {
         _ = client_to_server => {},
         _ = server_to_client => {},
+    }
+}
+
+/// A screencast frame on its way to the recorder, with what was known when it came.
+#[derive(Clone)]
+struct TappedFrame {
+    /// The whole DevTools message, still packed.
+    text: tokio_tungstenite::tungstenite::Utf8Bytes,
+    url: Option<String>,
+    title: Option<String>,
+    targets: TargetMap,
+}
+
+/// Hands the screencast frames of a connection to the recorder, in order; when they
+/// come faster than they are unpacked, the newest one wins.
+async fn record_tapped(
+    mut frames: tokio::sync::watch::Receiver<Option<TappedFrame>>,
+    tx: FrameSender,
+    source: FrameSource,
+) {
+    let visibility = Visibility::new(source.port);
+    while frames.changed().await.is_ok() {
+        let Some(frame) = frames.borrow_and_update().clone() else {
+            continue;
+        };
+        let Ok(mut val) = serde_json::from_str::<serde_json::Value>(frame.text.as_str()) else {
+            continue;
+        };
+        if val["method"] != "Page.screencastFrame" {
+            continue;
+        }
+        // Only the tab in front is recorded: a screencast of a background tab
+        // (Playwright pages, a second handoff view) would show the wrong picture.
+        // A frame whose page cannot be told is kept.
+        let page = source
+            .page
+            .as_deref()
+            .or_else(|| frame.targets.target_of(&val));
+        if let Some(id) = page {
+            if !visibility.is_visible(id).await {
+                continue;
+            }
+        }
+        if let serde_json::Value::String(data) = val["params"]["data"].take() {
+            let _ = tx.send(ProxyRecordingFrame {
+                url: frame.url,
+                title: frame.title,
+                data,
+            });
+        }
     }
 }
 
@@ -314,7 +350,7 @@ impl OwnershipTap {
 
 /// The page each CDP session of a browser connection is attached to, learnt from
 /// `Target.attachedToTarget` events and the answers to `Target.attachToTarget`.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct TargetMap {
     /// CDP session id -> target id (pages only).
     sessions: std::collections::HashMap<String, String>,
@@ -669,5 +705,58 @@ mod tests {
             r#"{"id":1,"method":"Emulation.setEmulatedMedia","params":{"features":[{"name":"prefers-reduced-motion","value":"reduce"}]}}"#
         )
         .is_none());
+    }
+
+    fn tapped(data: &str, session: &str, targets: &TargetMap) -> Option<TappedFrame> {
+        Some(TappedFrame {
+            text: serde_json::json!({
+                "method": "Page.screencastFrame", "sessionId": session, "params": { "data": data }
+            })
+            .to_string()
+            .into(),
+            url: Some(format!("https://x.test/{data}")),
+            title: None,
+            targets: targets.clone(),
+        })
+    }
+
+    #[tokio::test]
+    async fn tapped_frames_reach_the_recorder_in_order_and_only_from_the_visible_page() {
+        // A page that never says whether it is visible counts as hidden.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, mut recorded) = crate::recorder::test_frame_sender();
+        let (tap, frames) = tokio::sync::watch::channel(None);
+        let task = tokio::spawn(record_tapped(
+            frames,
+            tx.clone(),
+            FrameSource { port, page: None },
+        ));
+        let mut targets = TargetMap::default();
+        targets.sessions.insert("hidden".into(), "T1".into());
+        let pause = || tokio::time::sleep(std::time::Duration::from_millis(300));
+
+        assert!(tx.wants_frame());
+        tap.send_replace(tapped("a", "unknown", &targets));
+        pause().await;
+        assert!(tx.wants_frame(), "the frame interval is over");
+        // Both before the task runs: the newest is the one to show.
+        tap.send_replace(tapped("b", "unknown", &targets));
+        tap.send_replace(tapped("c", "unknown", &targets));
+        pause().await;
+        let got: Vec<_> = std::iter::from_fn(&mut recorded)
+            .map(|f| (f.data, f.url.unwrap()))
+            .collect();
+        let want = |d: &str| (d.to_string(), format!("https://x.test/{d}"));
+        assert_eq!(got, [want("a"), want("c")]);
+
+        tap.send_replace(tapped("d", "hidden", &targets));
+        // The connection ends: what was handed over is finished, then the task ends.
+        drop(tap);
+        tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("ends with the connection")
+            .unwrap();
+        assert!(recorded().is_none(), "a hidden page is not recorded");
     }
 }

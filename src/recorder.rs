@@ -65,6 +65,15 @@ pub struct FrameSender {
 pub struct RecorderClosed;
 
 impl FrameSender {
+    /// Whether a frame offered now could be taken, to spare unpacking one that is not.
+    pub fn wants_frame(&self) -> bool {
+        if self.tx.is_closed() || self.clock.is_paused() {
+            return false;
+        }
+        let last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        last.is_none_or(|(at, _)| at.elapsed() >= RECORD_FRAME_INTERVAL)
+    }
+
     /// Offer a frame. Ok also when it was dropped on purpose (paused, too soon after
     /// the last one, unchanged, queue full); Err once the recording has ended.
     pub fn send(&self, frame: ProxyRecordingFrame) -> Result<(), RecorderClosed> {
@@ -94,6 +103,18 @@ impl FrameSender {
             _ => Ok(()),
         }
     }
+}
+
+/// A sender without a recorder, and what arrives there.
+#[cfg(test)]
+pub(crate) fn test_frame_sender() -> (FrameSender, impl FnMut() -> Option<ProxyRecordingFrame>) {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(FRAME_QUEUE);
+    let sender = FrameSender {
+        tx,
+        clock: Arc::new(RecordingClock::new()),
+        last: Arc::default(),
+    };
+    (sender, move || rx.try_recv().ok().map(|f| f.frame))
 }
 
 /// Cheap identity of a frame's data, to skip a picture shown twice.
