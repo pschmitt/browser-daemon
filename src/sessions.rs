@@ -116,6 +116,33 @@ pub(crate) async fn reserve_slot(
     }
 }
 
+/// Marks an ephemeral node that has hosted its one session.
+const EPHEMERAL_CLAIM: &str = "ephemeral-claimed";
+const EPHEMERAL_TAKEN: (StatusCode, &str) = (
+    StatusCode::CONFLICT,
+    "This ephemeral node has already hosted a session",
+);
+
+/// Take the one session an ephemeral node hosts. It cannot be given back, so a
+/// request is checked before this.
+async fn claim_ephemeral_node(state_dir: &Path) -> Result<(), (StatusCode, &'static str)> {
+    let failed = (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Could not reserve ephemeral node",
+    );
+    fs::create_dir_all(state_dir).await.map_err(|_| failed)?;
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(state_dir.join(EPHEMERAL_CLAIM))
+        .await
+        .map(drop)
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => EPHEMERAL_TAKEN,
+            _ => failed,
+        })
+}
+
 #[derive(Default)]
 pub struct ProfileLocks(std::sync::Mutex<HashMap<Uuid, Arc<Mutex<()>>>>);
 
@@ -171,34 +198,13 @@ impl AppState {
         open: Vec<String>,
         vault: Option<bool>,
     ) -> Result<ManagedSession, (StatusCode, &'static str)> {
-        if self.ephemeral_node {
-            fs::create_dir_all(self.config.state_dir())
+        // Turned away before anything is set up; claimed once the request is known to be valid.
+        if self.ephemeral_node
+            && fs::try_exists(self.config.state_dir().join(EPHEMERAL_CLAIM))
                 .await
-                .map_err(|_| {
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "Could not reserve ephemeral node",
-                    )
-                })?;
-            let path = self.config.state_dir().join("ephemeral-claimed");
-            if let Err(error) = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)
-                .await
-            {
-                return Err(if error.kind() == std::io::ErrorKind::AlreadyExists {
-                    (
-                        StatusCode::CONFLICT,
-                        "This ephemeral node has already hosted a session",
-                    )
-                } else {
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "Could not reserve ephemeral node",
-                    )
-                });
-            }
+                .unwrap_or(false)
+        {
+            return Err(EPHEMERAL_TAKEN);
         }
         let persistent = persistent && !self.ephemeral_node;
         if engine == BrowserEngine::Firefox && self.config.firefox_bin.is_none() {
@@ -265,6 +271,10 @@ impl AppState {
                     .ok_or((StatusCode::BAD_REQUEST, "Unknown proxy on this node"))?,
             ),
         };
+
+        if self.ephemeral_node {
+            claim_ephemeral_node(self.config.state_dir()).await?;
+        }
 
         // An explicit choice wins, then the engine's default on this node.
         let engine_defaults = self.settings.get().engines.of(engine).clone();
@@ -1115,6 +1125,14 @@ mod tests {
         profile: Option<Uuid>,
     ) -> Result<Slot, (StatusCode, &'static str)> {
         reserve_slot(sessions, starting, locks, max, profile).await
+    }
+
+    #[tokio::test]
+    async fn an_ephemeral_node_is_claimed_once() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("state");
+        assert!(claim_ephemeral_node(&dir).await.is_ok());
+        assert_eq!(claim_ephemeral_node(&dir).await, Err(EPHEMERAL_TAKEN));
     }
 
     #[tokio::test]
