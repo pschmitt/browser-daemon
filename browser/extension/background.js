@@ -2082,19 +2082,6 @@ async function execute(command) {
   return (await api.scripting.executeScript({target: {tabId: tab}, func: pageAction, args: [action, params, grant.origin]}))[0]?.result;
 }
 
-// The live view's CDP socket, relayed by the daemon. Chromium answers from the
-// tab's debugger; Firefox emulates the subset the view uses (see `shim`).
-async function relayCdp(message, connection, currentGeneration, relay = null) {
-  const queued = relay !== null;
-  if (!queued) relays.add(relay = {channel: message.channel, closed: false});
-  // Chromium's debugger keeps the order itself, except while files are armed first.
-  if (!queued && typeof message.method === 'string' && message.method.startsWith('Input.') &&
-      (!chromium || fileTabs.get(message.tab)?.channels.has(message.channel))) {
-    queueInput(message, connection, currentGeneration, relay);
-    return;
-  }
-  const {channel, tab, id, method} = message;
-  const params = message.params || {};
 // Requests of live views that are being answered, to know when their viewer left.
 const relays = new Set();
 // Input takes effect in the order it came, per tab. An input that hangs holds up
@@ -2138,6 +2125,19 @@ function queueInput(message, connection, currentGeneration, relay) {
   });
 }
 
+// The live view's CDP socket, relayed by the daemon. Chromium answers from the
+// tab's debugger; Firefox emulates the subset the view uses (see `shim`).
+async function relayCdp(message, connection, currentGeneration, relay = null) {
+  const queued = relay !== null;
+  if (!queued) relays.add(relay = {channel: message.channel, closed: false});
+  // Chromium's debugger keeps the order itself, except while files are armed first.
+  if (!queued && typeof message.method === 'string' && message.method.startsWith('Input.') &&
+      (!chromium || fileTabs.get(message.tab)?.channels.has(message.channel))) {
+    queueInput(message, connection, currentGeneration, relay);
+    return;
+  }
+  const {channel, tab, id, method} = message;
+  const params = message.params || {};
   // A CDP client's session (Playwright via the daemon): the automation set, Chromium only.
   const automation = message.automation === true && chromium;
   const reply = value => {
@@ -2205,6 +2205,8 @@ function queueInput(message, connection, currentGeneration, relay) {
     // Browser/CDP errors can embed page content, input text or script source: only a
     // controlling CDP client gets them (it needs them, e.g. "Cannot find context").
     reply({error: {message: error instanceof ShimError || automation ? String(error?.message || error) : 'Action failed, or the tab is no longer shared.'}});
+  } finally {
+    relays.delete(relay);
   }
 }
 // What CDP clients set in a tab's debugger session (which the live views share), to
@@ -2216,8 +2218,6 @@ function leftBehind(tab, method, params, result) {
   leftovers.set(tab, left);
   if (method === 'Page.addScriptToEvaluateOnNewDocument' && result?.identifier) left.scripts.add(result.identifier);
   if (method === 'Runtime.addBinding' && params.name && params.name !== '__bdPasskey') left.bindings.add(params.name);
-  } finally {
-    relays.delete(relay);
 }
 const RESETS = [
   ['Fetch.disable', {}], ['Network.setExtraHTTPHeaders', {headers: {}}], ['Network.setCacheDisabled', {cacheDisabled: false}],
@@ -2243,6 +2243,7 @@ async function resetAutomation(tab) {
   await resumeFileNetwork(tab).catch(() => {});
 }
 function closeChannel(channel) {
+  for (const relay of relays) if (relay.channel === channel) relay.closed = true;
   stopChannelAudio(channel);
   stopFileChannel(channel);
   const tab = channels.get(channel);
@@ -2253,7 +2254,6 @@ function closeChannel(channel) {
   // Stop encoding frames nobody watches.
   if (chromium && castViewers.has(tab) && !leaveScreencast(tab, channel) && attached.has(tab)) {
     api.debugger.sendCommand({tabId: tab}, 'Page.stopScreencast', {}).catch(() => {});
-  for (const relay of relays) if (relay.channel === channel) relay.closed = true;
   }
 }
 function sendEvent(tab, method, params, channel) {
@@ -2640,7 +2640,10 @@ async function pump(channel) {
 }
 
 async function handleCommand(command, connection, currentGeneration) {
-  if (busy >= 16) return;
+  if (busy >= 16) {
+    if (connection.readyState === WebSocket.OPEN) connection.send(JSON.stringify({type: 'result', id: command.id, error: 'The browser is busy with other commands. Try again.'}));
+    return;
+  }
   busy++;
   // While it runs the tab shows RUN and counts as touched; taking the tab back cancels it.
   const run = {tab: command.tab, id: command.id, connection, cancelled: false};
@@ -2822,7 +2825,8 @@ async function applyShare(message) {
   shared = next;
   sharing.control = message.control === true;
   await api.storage.local.set({shareControl: sharing.control});
-  if (chromium) for (const id of shared.keys()) void attach(id).catch(() => {});
+  // An attached tab that was view-only before has no passkey hook yet.
+  if (chromium) for (const id of shared.keys()) void attach(id).then(() => hookPasskeys(id)).catch(() => hooked.delete(id));
   else for (const id of shared.keys()) void hookPasskeys(id).catch(() => hooked.delete(id));
   await Promise.all([...attached].filter(id => !shared.has(id)).map(detach));
   await publish();
@@ -2831,8 +2835,6 @@ async function applyShare(message) {
 
 async function localMessage(message, sender) {
   // Accept only our own extension UI, never a content script or web page.
-  if (message.type === 'fileBridge') return fileBridgeMessage(message, sender);
-  if (message.type === 'mediaAudio') return relayMediaAudio(message, sender);
   if (message.type === 'dashboardPair') return dashboardMessage(message, sender);
   const uiURL = new URL(sender.url || 'about:blank');
   const popupURL = new URL(api.runtime.getURL('popup.html'));
@@ -3089,6 +3091,13 @@ api.runtime.onMessage.addListener((message, sender, respond) => {
     })().catch(error => respond({error: error.message}));
     return true;
   }
+  // Sound and file chunks of the shared pages: they check their own grants at once,
+  // and must not wait for what the popup does.
+  if (message?.type === 'mediaAudio') { respond(relayMediaAudio(message, sender)); return; }
+  if (message?.type === 'fileBridge') {
+    void fileBridgeMessage(message, sender).then(respond, error => respond({error: error.message}));
+    return true;
+  }
   // Keep the response channel open in both Chromium and Firefox.
   // Serialize grant updates so Stop cannot race an in-flight Share.
   tabSerial = tabSerial.then(() => localMessage(message, sender)).then(
@@ -3184,6 +3193,8 @@ if (chromium) api.debugger.onEvent.addListener((source, method, params) => {
 if (chromium) api.debugger.onDetach.addListener((source, reason) => {
   attached.delete(source.tabId);
   hooked.delete(source.tabId);
+  castViewers.delete(source.tabId);
+  screencasts.delete(source.tabId);
   // Clicking the browser's "Cancel debugging" bar revokes sharing, and is never
   // silently undone by the next remote request. Other detaches (a browser page,
   // a crash) only end the attachment; the next request attaches again.
@@ -3204,8 +3215,6 @@ api.commands?.onCommand.addListener((command, tab) => {
 });
 void badge();
 // Whatever the last run left in the browser's proxy settings is stale: this
-  castViewers.delete(source.tabId);
-  screencasts.delete(source.tabId);
 // worker holds no connection yet (the proxy returns once it has one).
 void proxyReady.then(() => { ensureProxyListeners(); return clearBrowserProxy(); }).catch(() => {});
 buildTabMenu();

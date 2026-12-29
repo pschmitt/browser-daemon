@@ -1641,3 +1641,38 @@ test('Firefox applies input in order, and one that hangs does not block the tab'
   assert.equal(actions()[1][1].deltaY, 30);
   for (const id of [2, 3, 4, 5, 6]) assert.ok(relayed(s, id).result, `input ${id}`);
 });
+
+test('a command beyond the limit is answered, not dropped', async () => {
+  const h = harness(); const s = await h.pair();
+  await h.message({type: 'share', tabs: [1], control: false});
+  await h.flush();
+  h.api.debugger.sendCommand = () => new Promise(() => {});
+  for (let i = 0; i < 17; i++) s.receive({type: 'command', id: `c${i}`, tab: 1, action: 'screenshot', params: {}});
+  await h.flush();
+  const answers = s.sent.filter(m => m.type === 'result');
+  assert.deepEqual(answers.map(m => m.id), ['c16']);
+  assert.match(answers[0].error, /busy/);
+});
+
+test('sound and file chunks do not wait for a slow popup action', async () => {
+  const h = harness(); await h.pair();
+  await h.message({type: 'share', tabs: [1], control: false});
+  h.api.storage.local.set = () => new Promise(() => {});
+  void h.message({type: 'autoShare', enabled: true});
+  const page = {id: 'test', tab: h.tabs.get(1), frameId: 0, url: 'https://one.example/'};
+  assert.equal((await h.message({type: 'mediaAudio', token: 'x'}, page)).ok, false);
+  assert.equal((await h.message({type: 'fileBridge', cap: 'x'}, page)).ok, false);
+});
+
+test('Chromium hooks passkeys when a view-only share gets control', async () => {
+  const h = harness();
+  h.context.fetch = async () => ({text: async () => '', blob: async () => ({})});
+  await h.pair();
+  const hooks = () => cdpCalls(h, 'Runtime.addBinding').filter(c => c[3].name === '__bdPasskey').length;
+  await h.message({type: 'share', tabs: [1], control: false});
+  await h.flush();
+  assert.equal(hooks(), 0);
+  await h.message({type: 'share', tabs: [1], control: true});
+  await h.flush();
+  assert.equal(hooks(), 1);
+});
