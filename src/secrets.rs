@@ -301,21 +301,76 @@ fn base64_forms(secret: &str) -> Vec<String> {
     out
 }
 
+/// Whether a value is so short that it also turns up inside unrelated words,
+/// numbers and element references (`e123`): a card's CVV or expiry, a PIN. It is
+/// masked only where it stands alone.
+fn is_short(value: &str) -> bool {
+    value.chars().count() < 4 || (value.len() < 6 && value.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether `text` ends in an escape (`%3D`, `\n`, `\u003d`): its last character
+/// belongs to that, not to a word that goes on after it.
+fn ends_in_escape(text: &str) -> bool {
+    let b = text.as_bytes();
+    let hex = |n: usize| b.len() >= n && b[b.len() - n..].iter().all(u8::is_ascii_hexdigit);
+    (hex(2) && b[..b.len() - 2].ends_with(b"%"))
+        || (hex(4) && b[..b.len() - 4].ends_with(b"\\u"))
+        || matches!(b, [.., b'\\', b'n' | b'r' | b't' | b'b' | b'f'])
+}
+
+/// Replaces `value` with MASK where it is not part of a longer word or number.
+fn mask_standalone(text: &str, value: &str) -> String {
+    let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+    let (first, last) = (value.chars().next(), value.chars().next_back());
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    while let Some(i) = text[at..].find(value).map(|i| at + i) {
+        let end = i + value.len();
+        let before = &text[..i];
+        let inside = (word(first) && word(before.chars().next_back()) && !ends_in_escape(before))
+            || (word(last) && word(text[end..].chars().next()));
+        out.push_str(&text[at..i]);
+        if inside {
+            // Only one character on: the next match may overlap this one.
+            at = i + first.map_or(1, char::len_utf8);
+            out.push_str(&text[i..at]);
+        } else {
+            out.push_str(MASK);
+            at = end;
+        }
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
 /// Replaces every filled secret in the strings of `v` with MASK, in every
-/// form `variants` lists. Short values can also occur inside snapshots.
+/// form `variants` lists. Short values can also occur inside snapshots. The data
+/// of a picture is left alone: it holds no text, and masking would break it.
 pub fn redact(v: &mut Value, secrets: &[String]) {
     match v {
         Value::String(s) => {
             for secret in secrets.iter().filter(|s| !s.is_empty()) {
                 for variant in variants(secret) {
-                    if s.contains(variant.as_str()) {
-                        *s = s.replace(variant.as_str(), MASK);
+                    if !s.contains(variant.as_str()) {
+                        continue;
                     }
+                    *s = if is_short(&variant) {
+                        mask_standalone(s, &variant)
+                    } else {
+                        s.replace(variant.as_str(), MASK)
+                    };
                 }
             }
         }
         Value::Array(a) => a.iter_mut().for_each(|x| redact(x, secrets)),
-        Value::Object(o) => o.values_mut().for_each(|x| redact(x, secrets)),
+        Value::Object(o) => {
+            let image = o.get("type").is_some_and(|t| t == "image");
+            for (k, x) in o.iter_mut() {
+                if !(image && k == "data") {
+                    redact(x, secrets);
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -617,6 +672,51 @@ mod tests {
         let mut empty = json!("keep");
         redact(&mut empty, &[String::new()]);
         assert_eq!(empty, "keep");
+    }
+
+    #[test]
+    fn short_secrets_leave_pictures_refs_and_longer_words_alone() {
+        let filled: Vec<String> = ["12/30", "12", "30", "2030", "123"]
+            .map(String::from)
+            .to_vec();
+        let mut v = json!({ "content": [
+            { "type": "image", "mimeType": "image/png", "data": "iVBOR/12/30+123=" },
+            { "type": "text", "text": "- textbox \"CVV\" [ref=e123]: \"123\"\n- textbox [ref=f12e30]: 12/30\n- text: 41234 x12y 512" },
+        ]});
+        redact(&mut v, &filled);
+        assert_eq!(v["content"][0]["data"], "iVBOR/12/30+123=");
+        assert_eq!(
+            v["content"][1]["text"],
+            format!("- textbox \"CVV\" [ref=e123]: \"{MASK}\"\n- textbox [ref=f12e30]: {MASK}\n- text: 41234 x12y 512")
+        );
+        // Next to its field, however that is written.
+        for (text, want) in [
+            ("cvv=123&m=12&y=2030", "cvv=•••&m=•••&y=•••"),
+            ("cvv%3D123%26m%3D12", "cvv%3D•••%26m%3D•••"),
+            (r#"{\"cvv\":\"123\"}\n123\n12"#, r#"{\"cvv\":\"•••\"}\n•••\n•••"#),
+            (r"cvv\u003d123", r"cvv\u003d•••"),
+            ("cvv_123 12.30 exp 12-2030", "cvv_••• •••.••• exp •••-•••"),
+            ("CVV:123, 123", "CVV:•••, •••"),
+        ] {
+            assert_eq!(redact_str(text, &filled), want, "{text}");
+        }
+        // A match that is skipped does not hide one that overlaps it.
+        assert_eq!(redact_str("x1 1 1", &["1 1".into()]), format!("x1 {MASK}"));
+    }
+
+    #[test]
+    fn longer_secrets_are_masked_inside_words_too() {
+        // A password of four letters, a one-time code, a card number.
+        for secret in ["pa5s", "482913", "4111111111111111"] {
+            assert_eq!(
+                redact_str(&format!("x{secret}y"), &[secret.into()]),
+                format!("x{MASK}y")
+            );
+        }
+        // Text that says it is a picture is still text.
+        let mut v = json!({ "type": "image", "alt": "pa5s" });
+        redact(&mut v, &["pa5s".into()]);
+        assert_eq!(v["alt"], MASK);
     }
 
     #[test]

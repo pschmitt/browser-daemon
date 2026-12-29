@@ -1431,7 +1431,8 @@ impl State {
             if let (true, "exp_date", Some((month, year))) =
                 (card, field, secret.value.split_once('/'))
             {
-                filled.extend([month.to_string(), year.to_string()]);
+                // The page may show the year in full.
+                filled.extend([month.to_string(), year.to_string(), format!("20{year}")]);
             }
             if let Some(ref user) = secret.username {
                 // HTTP Basic auth carries both, base64-encoded.
