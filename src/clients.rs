@@ -3,6 +3,7 @@
 //! observers and aren't listed.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -212,28 +213,37 @@ pub async fn describe_origin(
     if addr.is_loopback() {
         return local.into();
     }
-    for (name, url) in peers {
-        let Some(host) = url::Url::parse(url)
-            .ok()
-            .and_then(|u| u.host_str().map(str::to_string))
-        else {
-            continue;
-        };
-        // A slow resolver must not hold a connecting client up.
-        let found = tokio::time::timeout(
-            std::time::Duration::from_millis(500),
-            tokio::net::lookup_host(format!("{host}:443")),
-        )
-        .await;
-        if found
-            .ok()
-            .and_then(Result::ok)
-            .is_some_and(|mut addrs| addrs.any(|a| a.ip() == addr))
-        {
-            return name.clone();
-        }
-    }
-    addr.to_string()
+    peer_at(addr, peers, |host| async move {
+        tokio::net::lookup_host(format!("{host}:443"))
+            .await
+            .map(|addrs| addrs.map(|a| a.ip()).collect())
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_else(|| addr.to_string())
+}
+
+/// The first of `peers` whose host resolves to `addr`. All are resolved at once, and
+/// a slow resolver must not hold a connecting client up.
+async fn peer_at<F: Future<Output = Vec<IpAddr>>>(
+    addr: IpAddr,
+    peers: &[(String, String)],
+    resolve: impl Fn(String) -> F,
+) -> Option<String> {
+    let hosts = peers.iter().filter_map(|(name, url)| {
+        let host = url::Url::parse(url).ok()?.host_str()?.to_string();
+        Some((name, host))
+    });
+    let lookups = hosts.map(|(name, host)| {
+        let found = tokio::time::timeout(std::time::Duration::from_millis(500), resolve(host));
+        async move { found.await.is_ok_and(|a| a.contains(&addr)).then_some(name) }
+    });
+    futures_util::future::join_all(lookups)
+        .await
+        .into_iter()
+        .flatten()
+        .next()
+        .cloned()
 }
 
 /// A reported value: trimmed, at most 200 characters, None if empty.
@@ -329,5 +339,28 @@ mod tests {
         assert_eq!(remote_addr(&h), Some("100.122.1.2".parse().unwrap()));
         h.insert("x-real-ip", "100.122.9.9".parse().unwrap());
         assert_eq!(remote_addr(&h), Some("100.122.9.9".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn origins_are_resolved_together() {
+        let peers: Vec<(String, String)> = (0..10)
+            .map(|i| (format!("node{i}"), format!("https://host{i}.test")))
+            .collect();
+        let addr: IpAddr = "192.0.2.7".parse().unwrap();
+        // host7 and host8 have the address, the others never answer.
+        let resolve = |host: String| async move {
+            if !["host7.test", "host8.test"].contains(&host.as_str()) {
+                std::future::pending::<()>().await;
+            }
+            vec![addr]
+        };
+        let t0 = std::time::Instant::now();
+        assert_eq!(
+            peer_at(addr, &peers, resolve).await.as_deref(),
+            Some("node7")
+        );
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2));
+        let nobody = |_| async { Vec::new() };
+        assert_eq!(peer_at(addr, &peers, nobody).await, None);
     }
 }
