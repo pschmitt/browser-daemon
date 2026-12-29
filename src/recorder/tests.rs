@@ -630,3 +630,49 @@ async fn the_recordings_list_follows_every_change_of_the_metadata() {
     assert_eq!(cached().len(), 1);
     let _ = std::fs::remove_dir_all(&config.recordings_dir);
 }
+
+fn frame_line(t: u64, data: &str) -> String {
+    format!("{{\"t\":{t},\"data\":\"{data}\"}}\n")
+}
+
+fn write_recording(config: &RecorderConfig, frames: Option<&str>) -> Uuid {
+    let id = Uuid::new_v4();
+    let dir = rec_dir_of(config, id);
+    std::fs::create_dir_all(&dir).unwrap();
+    if let Some(frames) = frames {
+        std::fs::write(dir.join("frames.jsonl"), frames).unwrap();
+    }
+    let meta = json!({ "id": id, "session_id": id, "profile": null, "node": "n",
+        "started_at_secs": 100, "ended_at_secs": 200, "duration_seconds": 1,
+        "frame_count": 1, "size_bytes": 1, "initial_url": null, "final_url": null,
+        "title": null, "status": "completed" });
+    std::fs::write(dir.join("meta.json"), meta.to_string()).unwrap();
+    id
+}
+
+#[tokio::test]
+async fn a_merge_never_deletes_what_it_could_not_read() {
+    let config = test_config("merge-unread");
+    let good = write_recording(&config, Some(&frame_line(0, "a")));
+    let exists = |id: Uuid| rec_dir_of(&config, id).join("meta.json").exists();
+    // Without its frames the merge fails, and leaves everything as it was.
+    let no_frames = write_recording(&config, None);
+    let err = merge_recordings(&config, &[good, no_frames], true)
+        .await
+        .unwrap_err();
+    assert!(err.contains(&no_frames.to_string()), "{err}");
+    assert!(exists(good) && exists(no_frames));
+    assert_eq!(
+        std::fs::read_dir(&config.recordings_dir).unwrap().count(),
+        2
+    );
+    // With a damaged one the rest is merged, and only the whole source goes.
+    let damaged = format!("{}garbage\n{}", frame_line(0, "b"), frame_line(5, "c"));
+    let damaged = write_recording(&config, Some(&damaged));
+    let merged = merge_recordings(&config, &[good, damaged], true)
+        .await
+        .unwrap();
+    assert_eq!(merged.frame_count, 3);
+    assert!(!exists(good) && exists(damaged));
+    let _ = std::fs::remove_dir_all(&config.recordings_dir);
+}

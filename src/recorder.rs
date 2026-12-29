@@ -1637,11 +1637,18 @@ fn merge_length(last_frame_ms: u64, source: &RecordingMeta) -> u64 {
     last_frame_ms.max(source.length_ms())
 }
 
+/// The frames of a source of a merge; one without them fails it.
+async fn open_frames(config: &RecorderConfig, id: Uuid) -> Result<fs::File, String> {
+    fs::File::open(rec_dir_of(config, id).join("frames.jsonl"))
+        .await
+        .map_err(|e| format!("the frames of recording {id} cannot be read: {e}"))
+}
+
 /// Merges recordings, in the order given, into a new one: their frames one after
 /// the other on one clock, their sound (if any) where it belongs. With `delete`,
 /// the originals are removed once the merge is written (but not when sound would
-/// be lost with them). The result is kept if any source was, and its age counts
-/// from the merge.
+/// be lost with them, nor one with frames or sound that could not be read). The
+/// result is kept if any source was, and its age counts from the merge.
 pub async fn merge_recordings(
     config: &RecorderConfig,
     ids: &[Uuid],
@@ -1680,12 +1687,11 @@ pub async fn merge_recordings(
         let mut lengths = Vec::new();
         for src in &sources {
             let mut last_t = 0;
-            if let Ok(f) = fs::File::open(rec_dir_of(config, src.id).join("frames.jsonl")).await {
-                let mut lines = tokio::io::BufReader::new(f).lines();
-                while let Some(line) = lines.next_line().await.map_err(|e| e.to_string())? {
-                    if let Ok(frame) = serde_json::from_str::<RecordingFrame>(&line) {
-                        last_t = last_t.max(frame.t);
-                    }
+            let f = open_frames(config, src.id).await?;
+            let mut lines = tokio::io::BufReader::new(f).lines();
+            while let Some(line) = lines.next_line().await.map_err(|e| e.to_string())? {
+                if let Ok(frame) = serde_json::from_str::<RecordingFrame>(&line) {
+                    last_t = last_t.max(frame.t);
                 }
             }
             lengths.push(merge_length(last_t, src));
@@ -1693,25 +1699,33 @@ pub async fn merge_recordings(
         let (starts, total_ms) = merge_plan(&lengths);
         let mut frames = 0u64;
         let mut audio = Vec::new();
+        // Sources with something that could not be read: never deleted.
+        let mut incomplete = HashSet::new();
         for (src, offset) in sources.iter().zip(&starts) {
             let src_dir = rec_dir_of(config, src.id);
             if src.audio {
-                audio.push((*offset, src_dir.join(crate::rec_audio::FILE)));
-            }
-            if let Ok(f) = fs::File::open(src_dir.join("frames.jsonl")).await {
-                let mut lines = tokio::io::BufReader::new(f).lines();
-                while let Some(line) = lines.next_line().await.map_err(|e| e.to_string())? {
-                    let Ok(mut frame) = serde_json::from_str::<RecordingFrame>(&line) else {
-                        continue;
-                    };
-                    frame.t += offset;
-                    let line = serde_json::to_string(&frame).map_err(|e| e.to_string())?;
-                    out.write_all(line.as_bytes())
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    out.write_all(b"\n").await.map_err(|e| e.to_string())?;
-                    frames += 1;
+                let sound = src_dir.join(crate::rec_audio::FILE);
+                if fs::File::open(&sound).await.is_err() {
+                    incomplete.insert(src.id);
                 }
+                audio.push((*offset, sound));
+            }
+            let f = open_frames(config, src.id).await?;
+            let mut lines = tokio::io::BufReader::new(f).lines();
+            while let Some(line) = lines.next_line().await.map_err(|e| e.to_string())? {
+                let Ok(mut frame) = serde_json::from_str::<RecordingFrame>(&line) else {
+                    if !line.trim().is_empty() {
+                        incomplete.insert(src.id);
+                    }
+                    continue;
+                };
+                frame.t += offset;
+                let line = serde_json::to_string(&frame).map_err(|e| e.to_string())?;
+                out.write_all(line.as_bytes())
+                    .await
+                    .map_err(|e| e.to_string())?;
+                out.write_all(b"\n").await.map_err(|e| e.to_string())?;
+                frames += 1;
             }
         }
         out.flush().await.map_err(|e| e.to_string())?;
@@ -1770,9 +1784,9 @@ pub async fn merge_recordings(
             .await
             .map_err(|e| e.to_string())?;
         let _ = fs::remove_file(dir.join(MERGING_FILE)).await;
-        Ok::<_, String>((meta, wanted_audio))
+        Ok::<_, String>((meta, wanted_audio, incomplete))
     };
-    let (meta, wanted_audio) = match work.await {
+    let (meta, wanted_audio, incomplete) = match work.await {
         Ok(m) => m,
         Err(e) => {
             let _ = fs::remove_dir_all(&dir).await;
@@ -1786,7 +1800,9 @@ pub async fn merge_recordings(
         warn!(recording_id = %id, "The merge lost the sound of its sources: they are kept");
     } else if delete {
         for id in ids {
-            if !delete_recording(config, *id).await {
+            if incomplete.contains(id) {
+                warn!(recording_id = %id, "A merged recording could not be read in full: it is kept");
+            } else if !delete_recording(config, *id).await {
                 warn!(recording_id = %id, "A merged recording could not be deleted (in use?)");
             }
         }
