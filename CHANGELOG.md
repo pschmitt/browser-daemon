@@ -35,6 +35,41 @@
   other clients' events.
 * Passkey requests that ran out of time are no longer sent to a returning secret
   agent.
+* Shared browsers: several viewers of a tab no longer stop each other's picture
+  (Chromium), typing no longer overtakes a click (Firefox), the tab list no longer
+  waits for icons, and a busy browser says so. Passkeys work after a share is
+  switched from view-only to control, text and PDF work on view-only tabs, and a
+  reconnect keeps the proxy choice.
+* Many viewers of a shared browser tab cost one screenshot, not one each.
+* Connections that have not signed in no longer use up the slots for browsers.
+* Dashboard: only the visible section is drawn, and one hung browser no longer holds
+  up the other sessions' pictures.
+* Live view: shared downloads are fetched when wanted, not by every open view.
+* Merging recordings never deletes one that could not be read in full.
+* Recordings recover from a lost screenshot or a crashed screen grabber; a full disk
+  ends them as interrupted. Seeking works with non-ASCII page titles.
+* Two label changes at once no longer undo each other, and the overview no longer
+  rereads every note and label file.
+* Clearing or moving a profile and merging recordings finish when the client
+  disconnects; an abandoned video export is stopped and cleaned up.
+* Proxies: a failed connection no longer ends a listener for good, and the NixOS
+  service may open more files.
+* An ephemeral node without a lifetime is destroyed after an hour without an answer.
+* OIDC: the first sign-in after a key rotation works, and a slow provider no longer
+  holds up every login.
+* MCP: the browser tools restart on the same profile after a crash, cancelling a call
+  stops it in the browser, and masking a card's CVV or expiry date no longer breaks
+  screenshots and element references. `browser_fetch` stops reading after 64 KiB.
+* Home Assistant: actions reach other nodes and survive a reload, an unknown
+  `entry_id` is an error, a refused secret asks for a new one, and the long lists of
+  the counters stay out of the recorder database.
+* Slow operations no longer time out early in the CLI, TUI, Python client and Home
+  Assistant.
+* `session vault` works for sessions on other nodes, and `extension list` shows when a
+  pairing expires.
+* TUI: quitting no longer waits for an open player, and a bad idle time is reported.
+* Python client: `node=` accepts the daemon's own name, and `find_profile` takes
+  `node=`.
 
 ### Security
 
@@ -42,10 +77,20 @@
   view, `/api/run` included, with an encoded `..` in the path.
 * `browser_export_auth` and `browser_fetch` sent the cluster secret to an ephemeral
   node, which has a credential of its own (and refused the call).
+* Pages in a browser could reach the daemon through the machine's other addresses, and
+  the IPv6 metadata address of cloud providers.
+* The password check of the SOCKS proxy could take an empty password for one whose
+  length is a multiple of 256.
+* MCP: HAR files held OAuth codes in `Location` and `Referer` headers and tokens in
+  form-encoded answers; login files exported by a killed server stayed on the disk; a
+  censored screenshot could miss secrets in long texts, and is now refused when a page
+  has too much text to check.
 
 ### Changed
 
 * Cloning a profile that is in use is refused; stop its session first.
+* Home Assistant: the default node and profile of the options now apply to
+  `create_session` and `run`; they did nothing before.
 
 ## [0.24.1] - 2026-12-18
 
