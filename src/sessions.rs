@@ -99,14 +99,12 @@ pub(crate) enum Slot {
     Reserved(Reservation),
 }
 
-/// Claim a slot for a launch, or find the session the profile already has.
-/// A profile another request is launching right now is waited for, then
-/// attached to; one whose last browser is still quitting is waited for too.
 const SESSION_LIMIT: (StatusCode, &str) = (
     StatusCode::SERVICE_UNAVAILABLE,
     "Session limit reached. Try again later.",
 );
 
+/// See `AppState::gives_way`.
 fn gives_way(auth: &auth::Auth, session: &ManagedSession) -> bool {
     session.viewer_count.load(Ordering::SeqCst) == 0
         && session
@@ -115,6 +113,9 @@ fn gives_way(auth: &auth::Auth, session: &ManagedSession) -> bool {
             .is_some_and(|p| auth.is_run_token_profile(p))
 }
 
+/// Claim a slot for a launch, or find the session the profile already has.
+/// A profile another request is launching right now is waited for, then
+/// attached to; one whose last browser is still quitting is waited for too.
 pub(crate) async fn reserve_slot(
     sessions: &RwLock<HashMap<Uuid, ManagedSession>>,
     starting: &Arc<Starting>,
