@@ -41,6 +41,8 @@ pub async fn bridge_websockets(
     ownership: Option<(Arc<crate::clients::Clients>, u64)>,
     // Chromium clients that opted in (`human_input=1`): see human_input.rs.
     human_input: bool,
+    // The run of a run token: messages it may not send are answered here.
+    guard: Option<crate::scoped::Guard>,
 ) {
     let mut human = human_input.then(crate::human_input::HumanInput::new);
     let downloads = std::sync::Mutex::new(downloads);
@@ -60,6 +62,20 @@ pub async fn bridge_websockets(
         while let Some(Ok(msg)) = client_rx.next().await {
             if let (Some((activity, observer)), ClientMsg::Text(text)) = (&activity, &msg) {
                 activity.note_command(text.as_str(), *observer);
+            }
+            if let Some(guard) = &guard {
+                let refused = match &msg {
+                    ClientMsg::Text(text) => guard.refuse(text.as_str()),
+                    ClientMsg::Binary(_) => break,
+                    _ => None,
+                };
+                if let Some(answer) = refused {
+                    let answer = ClientMsg::Text(answer.into());
+                    if client_tx.lock().await.send(answer).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
             }
             let server_msg = match msg {
                 ClientMsg::Text(text) => {

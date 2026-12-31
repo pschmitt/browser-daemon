@@ -65,6 +65,8 @@ Options:
           Shared cluster secret for peer-to-peer authentication
       --cluster-secret-file <CLUSTER_SECRET_FILE>
           Path to file containing shared cluster secret
+      --run-tokens <RUN_TOKENS>
+          Run tokens: a JSON file with what each may do (docs/access-control.md). Such a token starts given scripts in given profiles, without the cluster secret
       --allowed-host <ALLOWED_HOSTS>
           A `Host` (HOST[:PORT]) the node answers to besides its public URL's and loopback's (repeat for several); other hosts get 403
       --recordings-dir <RECORDINGS_DIR>

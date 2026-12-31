@@ -25,6 +25,30 @@ let
   stateDirectory =
     if lib.hasPrefix "/var/lib/" cfg.dataDir then lib.removePrefix "/var/lib/" cfg.dataDir else null;
   sa = cfg.secretAgent;
+  runTokenCredential = name: "run-token-${builtins.hashString "sha256" name}";
+  # What the run tokens may do; the tokens themselves are systemd credentials.
+  runTokens = pkgs.writeText "browser-daemon-run-tokens.json" (
+    builtins.toJSON (
+      lib.mapAttrsToList (
+        name: t:
+        {
+          inherit name;
+          inherit (t)
+            profiles
+            scripts
+            sites
+            proxy
+            ;
+        }
+        // (
+          if t.tokenFile != null then
+            { token_file = runTokenCredential name; }
+          else
+            { sha256 = lib.toLower t.sha256; }
+        )
+      ) cfg.run.tokens
+    )
+  );
   # rbw (and the phone unlock) use the rbw-agent in the user's runtime directory,
   # which a system service is not given.
   secretAgentStart = pkgs.writeShellScript "browser-daemon-secret-agent" ''
@@ -521,8 +545,67 @@ in
         description = ''
           Serve `POST /api/run`: Playwright scripts and steps sent by clients run on this
           node, in a Node.js process per run under Node's permission model. Needs a
-          cluster secret; only the secret (not a viewer token) may start runs.
+          cluster secret; only the secret (not a viewer token) may start runs, and the
+          `tokens` within their limits.
         '';
+      };
+      tokens = lib.mkOption {
+        default = { };
+        example = lib.literalExpression ''
+          {
+            statements = {
+              tokenFile = "/run/secrets/browser-daemon/statements-token";
+              profiles = [ "bank" ];
+              scripts = [ (builtins.hashFile "sha256" ./statement.js) ];
+              sites = [ "bank.example" ];
+              proxy = "home";
+            };
+          }
+        '';
+        description = ''
+          Run tokens: each starts the given scripts in the given profiles, and can do
+          nothing else on the node (docs/access-control.md). For a client that should
+          not hold the cluster secret. Remove an entry to revoke the token.
+        '';
+        type = lib.types.attrsOf (
+          lib.types.submodule {
+            options = {
+              tokenFile = lib.mkOption {
+                type = lib.types.nullOr lib.types.str;
+                default = null;
+                description = ''
+                  Absolute path of a file with the token, at least 32 characters
+                  (`openssl rand -hex 32`). Read by systemd, so the service user need
+                  not have access. Give a string, not a Nix path literal (that would
+                  copy it into the Nix store).
+                '';
+              };
+              sha256 = lib.mkOption {
+                type = lib.types.nullOr (lib.types.strMatching "[0-9a-fA-F]{64}");
+                default = null;
+                description = "SHA-256 of the token, instead of `tokenFile`. Only for a random token: anyone can read the Nix store.";
+              };
+              profiles = lib.mkOption {
+                type = lib.types.nonEmptyListOf lib.types.str;
+                description = "Names of the profiles it may use. A missing one is created on first use.";
+              };
+              scripts = lib.mkOption {
+                type = lib.types.nonEmptyListOf (lib.types.strMatching "[0-9a-fA-F]{64}");
+                description = "SHA-256 of each script it may run, as sent in `script`. Read a script before you allow it: it runs on this node.";
+              };
+              sites = lib.mkOption {
+                type = lib.types.nonEmptyListOf lib.types.str;
+                example = [ "bank.example" ];
+                description = "Sites its runs may open: a domain (https, with its subdomains) or one origin such as `http://10.0.0.9:8080`.";
+              };
+              proxy = lib.mkOption {
+                type = lib.types.nullOr lib.types.str;
+                default = null;
+                description = "Id of the proxy (`proxies`) its browsers have to use. A run in a browser that does not use it is refused.";
+              };
+            };
+          }
+        );
       };
       nodePackage = lib.mkPackageOption pkgs "nodejs-slim" { };
       playwrightCorePackage = lib.mkPackageOption pkgs "playwright-driver" { };
@@ -819,6 +902,21 @@ in
         {
           assertion = cfg.run.enable -> (cfg.clusterSecret != null || cfg.clusterSecretFile != null);
           message = "services.browser-daemon.run needs a cluster secret (clusterSecretFile): runs execute code on the node.";
+        }
+        {
+          assertion = cfg.run.tokens != { } -> cfg.run.enable;
+          message = "services.browser-daemon.run.tokens needs run.enable.";
+        }
+        {
+          assertion = lib.all (
+            t:
+            (t.tokenFile == null) != (t.sha256 == null)
+            && (
+              t.tokenFile == null
+              || (lib.hasPrefix "/" t.tokenFile && !(lib.hasPrefix "${builtins.storeDir}/" t.tokenFile))
+            )
+          ) (lib.attrValues cfg.run.tokens);
+          message = "services.browser-daemon.run.tokens: each needs either a tokenFile (absolute, outside the Nix store) or a sha256.";
         }
         {
           assertion =
@@ -1129,12 +1227,20 @@ in
                 "--playwright-core"
                 "${cfg.run.playwrightCorePackage}"
               ]
+              ++ lib.optionals (cfg.run.tokens != { }) [
+                "--run-tokens"
+                "${runTokens}"
+              ]
               ++ lib.optionals (cfg.sessionMemoryMaxMB != null) [
                 "--max-session-memory-mb"
                 (toString cfg.sessionMemoryMaxMB)
               ]
             );
-            LoadCredential = lib.optional cfg.oidc.enable "oidc-client-secret:${cfg.oidc.clientSecretFile}";
+            LoadCredential =
+              lib.optional cfg.oidc.enable "oidc-client-secret:${cfg.oidc.clientSecretFile}"
+              ++ lib.mapAttrsToList (name: t: "${runTokenCredential name}:${t.tokenFile}") (
+                lib.filterAttrs (_: t: t.tokenFile != null) cfg.run.tokens
+              );
             # Every proxied connection takes two descriptors; the usual soft limit is 1024.
             LimitNOFILE = lib.mkDefault 65536;
             Restart = "always";

@@ -22,7 +22,7 @@ curl -s https://browser.example.org/api/run \
   "url": "https://example.org/account", "logs": [], "ms": 2210 }
 ```
 
-Runs are off unless the node is started with `--run-node` and `--playwright-core` (NixOS: `services.browser-daemon.run.enable`), and they need a cluster secret on the node.
+Runs are off unless the node is started with `--run-node` and `--playwright-core` (NixOS: `services.browser-daemon.run.enable`), and they need a cluster secret on the node. A program that should not have the cluster secret can get a [run token](access-control.md#run-tokens), which only starts given scripts in given profiles.
 
 ## The browser
 
@@ -114,12 +114,13 @@ The status is 200 when the run succeeded, 422 when the script or a step failed, 
 
 A run executes code on the node, so:
 
-- Only the **cluster secret** may start one (not a viewer token, which a page in a session can obtain), also through a peer; and a node without a cluster secret refuses runs.
+- Only the **cluster secret** may start any run (not a viewer token, which a page in a session can obtain), also through a peer; and a node without a cluster secret refuses runs.
+- A **[run token](access-control.md#run-tokens)** starts only the scripts whose checksum it is configured with, in a running session on one of its profiles, on this node. Its requests take `session_id`, `tab`, `keep_open`, `script`, `args`, `client` and the timeouts; any other field is refused.
 - Each run is a Node.js process of its own under Node's [permission model](https://nodejs.org/api/permissions.html): it may read only playwright-core and its own directory and write only its own temporary directory, and it cannot start processes, worker threads or native add-ons. It reaches the browser through the daemon's own CDP endpoint with a token that the script does not see. Its environment holds nothing else.
-- The run's directory is removed when it ends; the process is killed at the deadline. At most four runs go at once; more wait.
+- The run's directory is removed when it ends; the process is killed at the deadline. At most four runs go at once; more wait. The runs of run tokens are not among them: they go one at a time, beside the four.
 - The daemon logs that a run happened (profile, number of steps, outcome, time), never the script, the steps or `args`. The runner's error output is discarded, as it may quote them.
 
-What this does not protect: the script drives the browser, so it can do whatever the profile is signed in to, and read what its pages show. It can reach the network as the node does. Give the cluster secret only to clients you would let use the browser itself.
+What this does not protect: the script drives the browser, so it can do whatever the profile is signed in to, and read what its pages show. It can reach the network as the node does. Give the cluster secret only to clients you would let use the browser itself, and a run token to the others.
 
 ## Clients
 

@@ -224,7 +224,8 @@ pub(crate) fn login_page(
 ) -> Response {
     // With OIDC, only a browser that proves a sign-in (or the secret) gets the cookie.
     if let Some(oidc) = &state.oidc {
-        if state.auth.credential(headers, None, auth::now()).is_none() {
+        let known = state.auth.credential(headers, None, auth::now());
+        if !known.is_some_and(auth::Credential::is_viewer) {
             let back = uri.path_and_query().map_or("/", |p| p.as_str());
             return oidc.login_redirect(back);
         }

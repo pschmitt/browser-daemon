@@ -13,6 +13,8 @@ static RUNNER_JS: &str = include_str!("../playwright-runner.mjs");
 
 /// Runs at once on a node; more wait for a slot.
 const MAX_CONCURRENT_RUNS: usize = 4;
+/// How long a run token's run waits for another one before it is turned away.
+const TOKEN_SLOT_WAIT: Duration = Duration::from_secs(30);
 const DEFAULT_TIMEOUT_SECS: u64 = 60;
 const MAX_TIMEOUT_SECS: u64 = 600;
 const DEFAULT_ACTION_TIMEOUT_SECS: u64 = 15;
@@ -31,6 +33,9 @@ pub(crate) struct Runner {
     /// Where the daemon itself listens, for the runner's CDP connection.
     endpoint_base: String,
     slots: tokio::sync::Semaphore,
+    /// Runs started with a run token have a slot of their own: they may take minutes,
+    /// and the others must not wait for them.
+    token_slot: tokio::sync::Semaphore,
 }
 
 impl Runner {
@@ -72,6 +77,7 @@ impl Runner {
             allow_net,
             endpoint_base: endpoint_base(bind),
             slots: tokio::sync::Semaphore::new(MAX_CONCURRENT_RUNS),
+            token_slot: tokio::sync::Semaphore::new(1),
         })
     }
 }
@@ -305,13 +311,30 @@ pub(crate) async fn api_run(
         }
     }
 
-    let _slot = runner
-        .slots
-        .acquire()
-        .await
-        .map_err(|_| api_error(StatusCode::SERVICE_UNAVAILABLE, "Shutting down"))?;
+    let scope = match state.auth.credential(&headers, None, auth::now()) {
+        Some(auth::Credential::Scoped(scope)) => Some(scope),
+        _ => None,
+    };
+    let slot = match scope {
+        None => runner.slots.acquire().await,
+        Some(_) => tokio::time::timeout(TOKEN_SLOT_WAIT, runner.token_slot.acquire())
+            .await
+            .map_err(|_| {
+                api_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Another run is in progress. Try again later.",
+                )
+            })?,
+    };
+    let _slot = slot.map_err(|_| api_error(StatusCode::SERVICE_UNAVAILABLE, "Shutting down"))?;
     let started = Instant::now();
-    let out = run(&state, runner, &req).await?;
+    let token = match (scope, req.session_id) {
+        (None, _) => state.auth.issue(auth::now()).map(|(token, _)| token),
+        // A run token's run gets a token for its own session and nothing else.
+        (Some(scope), Some(session)) => state.auth.issue_run(scope, session, auth::now()),
+        (Some(_), None) => None,
+    };
+    let out = run(runner, &req, token.as_deref()).await?;
     let ok = out.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
     let timed_out = out
         .get("timed_out")
@@ -335,9 +358,9 @@ pub(crate) async fn api_run(
 
 /// Runs the request in a Node process of its own and returns what it printed.
 async fn run(
-    state: &AppState,
     runner: &Runner,
     req: &RunRequest,
+    token: Option<&str>,
 ) -> Result<serde_json::Value, ApiError> {
     let internal = |e: std::io::Error| {
         error!(error = %e, "Run could not start");
@@ -396,7 +419,7 @@ async fn run(
         // Errors may quote the script and its values: never kept.
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    if let Some((token, _)) = state.auth.issue(auth::now()) {
+    if let Some(token) = token {
         cmd.env("BD_RUN_TOKEN", token);
     }
     let mut child = cmd.spawn().map_err(internal)?;

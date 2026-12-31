@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+* **Run tokens** (`services.browser-daemon.run.tokens`, `--run-tokens`): a program can
+  start given Playwright scripts in given profiles, on given sites and through a given
+  proxy, without the cluster secret. Its browsers give way when somebody else needs a
+  session ([Run tokens](docs/access-control.md#run-tokens)). Nothing changes on a node
+  without one.
+
 ## [0.26.0] - 2026-12-30
 
 ### Added

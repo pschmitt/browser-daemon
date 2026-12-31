@@ -16,6 +16,9 @@
 //! (peers, the CLI, the secret agent) and is never put in a URL or a page.
 //! Without a cluster secret the daemon is open as before, but the Host and
 //! Origin checks still apply.
+//!
+//! Run tokens (scoped.rs) are weaker than both: a few routes, for the profiles they
+//! name. They count in a header only, never as a cookie or in an address.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -25,7 +28,10 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
+use tracing::{debug, warn};
+use uuid::Uuid;
 
+use crate::scoped::{self, Scope};
 use crate::AppState;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -65,13 +71,29 @@ pub enum Credential {
     Token,
     /// The cluster secret itself: a peer, the CLI or the secret agent.
     Secret,
+    /// A run token, by its place in the configuration (see scoped.rs).
+    Scoped(usize),
+    /// The token of one run that was started with a run token: the CDP connection to
+    /// this session.
+    Run { scope: usize, session: Uuid },
 }
+
+impl Credential {
+    /// Whether it opens the dashboard and what a viewer may do.
+    pub fn is_viewer(self) -> bool {
+        matches!(self, Self::Open | Self::Token | Self::Secret)
+    }
+}
+
+/// A run connects to its browser right away; its token is of no use after that.
+const RUN_TOKEN_TTL_SECS: u64 = 120;
 
 pub struct Auth {
     secret: Option<String>,
     /// HMAC key for tokens, derived from the secret.
     key: Option<Vec<u8>>,
     hosts: HostPolicy,
+    scopes: Vec<Scope>,
 }
 
 impl Auth {
@@ -81,7 +103,55 @@ impl Auth {
             mac.update(b"browser-daemon auth token v1");
             mac.finalize().into_bytes().to_vec()
         });
-        Self { secret, key, hosts }
+        Self {
+            secret,
+            key,
+            hosts,
+            scopes: Vec::new(),
+        }
+    }
+
+    /// Also takes these run tokens.
+    pub fn with_run_tokens(mut self, scopes: Vec<Scope>) -> Self {
+        self.scopes = scopes;
+        self
+    }
+
+    pub fn scope(&self, index: usize) -> Option<&Scope> {
+        self.scopes.get(index)
+    }
+
+    /// Whether the profile is one that a run token works in.
+    pub fn is_run_token_profile(&self, name: &str) -> bool {
+        self.scopes.iter().any(|s| s.has_profile(name))
+    }
+
+    fn run_mac(&self, scope: usize, session: Uuid, expires: u64) -> Option<HmacSha256> {
+        let id = self.scopes.get(scope)?.id();
+        self.mac(&format!("run token v1 {id} {session} {expires}"))
+    }
+
+    /// The token of a run in `session` that a run token started.
+    pub fn issue_run(&self, scope: usize, session: Uuid, now: u64) -> Option<String> {
+        let expires = now + RUN_TOKEN_TTL_SECS;
+        let tag = self.run_mac(scope, session, expires)?.finalize();
+        let tag = hex(&tag.into_bytes());
+        Some(format!("run.{scope}.{session}.{expires}.{tag}"))
+    }
+
+    fn verify_run(&self, token: &str, now: u64) -> Option<Credential> {
+        let mut parts = token.strip_prefix("run.")?.split('.');
+        let scope = parts.next()?.parse().ok()?;
+        let session = Uuid::parse_str(parts.next()?).ok()?;
+        let expires = parts.next()?.parse().ok()?;
+        let tag = unhex(parts.next()?)?;
+        let ok = parts.next().is_none()
+            && expires > now
+            && self
+                .run_mac(scope, session, expires)?
+                .verify_slice(&tag)
+                .is_ok();
+        ok.then_some(Credential::Run { scope, session })
     }
 
     #[allow(dead_code)]
@@ -180,7 +250,15 @@ impl Auth {
                 best = Some(Credential::Token);
             }
         }
-        best
+        best.or_else(|| {
+            header_candidates(headers).iter().find_map(|c| {
+                self.scopes
+                    .iter()
+                    .position(|s| s.is(c))
+                    .map(Credential::Scoped)
+                    .or_else(|| self.verify_run(c, now))
+            })
+        })
     }
 
     /// The `Set-Cookie` value that logs a browser in.
@@ -252,9 +330,12 @@ impl Auth {
             return Err(Refusal::new(StatusCode::FORBIDDEN, "Cross-site request"));
         }
         if public {
-            return Ok(self
-                .credential(req.headers, req.query_auth, now)
-                .unwrap_or(Credential::Open));
+            return match self.credential(req.headers, req.query_auth, now) {
+                // Not even the pages that sign a browser in; `/health` says nothing.
+                Some(c) if !c.is_viewer() && req.path != "/health" => Err(scoped::REFUSED),
+                Some(c) if c.is_viewer() => Ok(c),
+                _ => Ok(Credential::Open),
+            };
         }
         let Some(cred) = self.credential(req.headers, req.query_auth, now) else {
             return Err(Refusal::new(
@@ -262,6 +343,20 @@ impl Auth {
                 "Unauthorized: invalid or missing credentials",
             ));
         };
+        match cred {
+            // `layer` looks closer: at the profile, the session and the body.
+            Credential::Scoped(_) => {
+                return scoped::route(req.method, req.path)
+                    .map(|_| cred)
+                    .ok_or(scoped::REFUSED)
+            }
+            Credential::Run { .. } => {
+                return (req.path == "/chromium")
+                    .then_some(cred)
+                    .ok_or(scoped::REFUSED)
+            }
+            _ => {}
+        }
         let dashboard_pair = req.method == Method::POST
             && req.path == "/api/extension/pair"
             && self.can_pair(req.headers, now);
@@ -281,13 +376,14 @@ impl Auth {
     }
 }
 
+#[derive(Debug)]
 pub struct Refusal {
     pub status: StatusCode,
     pub message: &'static str,
 }
 
 impl Refusal {
-    fn new(status: StatusCode, message: &'static str) -> Self {
+    pub const fn new(status: StatusCode, message: &'static str) -> Self {
         Self { status, message }
     }
 }
@@ -420,7 +516,7 @@ pub fn secret_only(method: &Method, path: &str) -> bool {
             && path.matches('/').count() == 3)
 }
 
-fn candidates(headers: &HeaderMap, query_auth: Option<&str>) -> Vec<String> {
+fn header_candidates(headers: &HeaderMap) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(h) = headers
         .get(header::AUTHORIZATION)
@@ -439,6 +535,11 @@ fn candidates(headers: &HeaderMap, query_auth: Option<&str>) -> Vec<String> {
     {
         out.push(h.trim().to_string());
     }
+    out
+}
+
+fn candidates(headers: &HeaderMap, query_auth: Option<&str>) -> Vec<String> {
+    let mut out = header_candidates(headers);
     if let Some(q) = query_auth {
         out.push(q.to_string());
     }
@@ -615,7 +716,46 @@ pub async fn layer(State(state): State<AppState>, mut req: Request, next: Next) 
         sec_fetch_mode: mode.as_deref(),
         query_auth: q.as_deref(),
     };
-    match auth.decide(&info, now()) {
+    let decided = auth.decide(&info, now());
+    match decided {
+        Ok(Credential::Scoped(index)) => {
+            let Some(scope) = auth.scope(index) else {
+                return scoped::REFUSED.into_response();
+            };
+            let (method, path) = (req.method().clone(), req.uri().path().to_string());
+            let sessions = state.sessions.clone();
+            let look = |id| {
+                let sessions = sessions.clone();
+                async move {
+                    let guard = sessions.read().await;
+                    guard.get(&id).map(|s| scoped::SessionView {
+                        profile: s.profile.clone(),
+                        proxy: s.relay.current(),
+                    })
+                }
+            };
+            match scoped::admit(scope, req, look).await {
+                Ok(req) => {
+                    debug!(token = %scope.name, %method, %path, "Run token used");
+                    next.run(req).await
+                }
+                Err(refusal) => {
+                    warn!(token = %scope.name, %method, %path, reason = refusal.message, "Run token refused");
+                    refusal.into_response()
+                }
+            }
+        }
+        Ok(Credential::Run { session, .. }) => {
+            if !scoped::is_run_connection(
+                req.method(),
+                req.uri().path(),
+                req.uri().query(),
+                session,
+            ) {
+                return scoped::REFUSED.into_response();
+            }
+            next.run(req).await
+        }
         Ok(cred) => {
             // Handlers still run `check_auth`: hand them the credential as a header.
             if let (Some(q), true) = (q.as_deref(), cred != Credential::Open) {
@@ -752,6 +892,181 @@ mod tests {
             ]);
             assert_eq!(decide(&a, &r), Ok(Credential::Token));
         }
+    }
+
+    fn with_run_token() -> Auth {
+        auth(Some("s3cret")).with_run_tokens(vec![crate::scoped::tests::scope()])
+    }
+
+    /// Requests of the dashboard, the CLI, peers, the MCP server, integrations and the
+    /// extension: with and without run tokens on the node they fare the same.
+    #[test]
+    fn run_tokens_change_nothing_for_others() {
+        let (plain, with) = (auth(Some("s3cret")), with_run_token());
+        let token = plain.issue(1_000).unwrap().0;
+        assert_eq!(with.issue(1_000).unwrap().0, token);
+        assert_eq!(with.cookie(true, 1_000), plain.cookie(true, 1_000));
+        let credentials = [
+            None,
+            Some(("authorization", format!("Bearer {token}"))),
+            Some(("cookie", format!("bd_auth={token}"))),
+            Some(("authorization", "Bearer s3cret".to_string())),
+            Some(("x-browser-cluster-secret", "s3cret".to_string())),
+            Some(("x-browser-cluster-secret", "wrong".to_string())),
+        ];
+        let id = Uuid::from_u128(1);
+        let paths = [
+            "/",
+            "/handoff/",
+            "/health",
+            "/json/version",
+            "/json/list",
+            "/chromium",
+            "/firefox",
+            "/api/auth/token",
+            "/api/run",
+            "/api/peers/far/run",
+            "/api/peers",
+            "/api/peers/far",
+            "/api/mesh/overview",
+            "/api/sessions",
+            "/api/profiles",
+            "/api/profiles/bank",
+            "/api/profiles/bank/export",
+            "/api/secret-agent/next",
+            "/api/extension/pair",
+            "/api/extension/config",
+            "/api/extension/connect",
+            "/api/extension/nodes",
+            "/api/agent-topic",
+            "/api/pages/ABC/autofill",
+            "/devtools/page/ABC",
+            "/share/node/token",
+            "/auth/oidc/login",
+        ]
+        .map(String::from)
+        .into_iter()
+        .chain([
+            format!("/api/sessions/{id}"),
+            format!("/api/sessions/{id}/login"),
+            format!("/api/sessions/{id}/downloads"),
+            format!("/api/sessions/{id}/expire-unattached"),
+        ])
+        .collect::<Vec<_>>();
+        for credential in &credentials {
+            for path in &paths {
+                for method in [Method::GET, Method::POST, Method::PATCH, Method::DELETE] {
+                    for query in [None, Some(token.as_str())] {
+                        let mut r = req(path);
+                        r.method = method.clone();
+                        r.query = query;
+                        if let Some((k, v)) = credential {
+                            r.headers = headers(&[(k, v)]);
+                        }
+                        let got = decide(&with, &r);
+                        assert_eq!(got, decide(&plain, &r), "{method} {path} {credential:?}");
+                        assert!(got.is_err() || got.unwrap().is_viewer());
+                    }
+                }
+            }
+        }
+        // An open node stays open.
+        assert_eq!(
+            decide(&auth(None), &req("/api/sessions")),
+            Ok(Credential::Open)
+        );
+    }
+
+    #[test]
+    fn a_run_token_opens_its_routes_only() {
+        use crate::scoped::tests::TOKEN;
+        let a = with_run_token();
+        let bearer = format!("Bearer {TOKEN}");
+        for (name, value) in [
+            ("authorization", bearer.as_str()),
+            ("x-browser-cluster-secret", TOKEN),
+        ] {
+            let ask = |method: Method, path: &str| {
+                let mut r = req(path);
+                r.method = method;
+                r.headers = headers(&[(name, value)]);
+                decide(&a, &r)
+            };
+            assert_eq!(ask(Method::POST, "/api/run"), Ok(Credential::Scoped(0)));
+            assert_eq!(
+                ask(Method::POST, "/api/sessions"),
+                Ok(Credential::Scoped(0))
+            );
+            assert_eq!(ask(Method::GET, "/health"), Ok(Credential::Open));
+            for path in [
+                "/",
+                "/handoff/",
+                "/dashboard",
+                "/auth/oidc/login",
+                "/api/auth/token",
+                "/api/mesh/overview",
+                "/api/sessions",
+                "/api/profiles",
+                "/chromium",
+                "/api/peers/far/sessions",
+                "/api/secret-agent/next",
+                "/api/settings",
+            ] {
+                assert_eq!(ask(Method::GET, path), Err(StatusCode::FORBIDDEN), "{path}");
+            }
+            assert!(!a.can_pair(&headers(&[(name, value)]), 1_000));
+        }
+        // Not as a cookie, not in an address, and not once it is out of the configuration.
+        let mut r = req("/api/run");
+        r.method = Method::POST;
+        r.headers = headers(&[("cookie", &format!("bd_auth={TOKEN}"))]);
+        assert_eq!(decide(&a, &r), Err(StatusCode::UNAUTHORIZED));
+        r.headers = HeaderMap::new();
+        r.query = Some(TOKEN);
+        assert_eq!(decide(&a, &r), Err(StatusCode::UNAUTHORIZED));
+        r.query = None;
+        r.headers = headers(&[("authorization", &bearer)]);
+        assert_eq!(
+            decide(&auth(Some("s3cret")), &r),
+            Err(StatusCode::UNAUTHORIZED)
+        );
+    }
+
+    #[test]
+    fn the_token_of_a_run_connects_to_its_browser_and_nothing_else() {
+        let a = with_run_token();
+        let session = Uuid::from_u128(1);
+        let token = a.issue_run(0, session, 1_000).unwrap();
+        let ask = |a: &Auth, token: &str, path: &str| {
+            let mut r = req(path);
+            r.headers = headers(&[("authorization", &format!("Bearer {token}"))]);
+            decide(a, &r)
+        };
+        let run = Credential::Run { scope: 0, session };
+        assert_eq!(ask(&a, &token, "/chromium"), Ok(run));
+        for path in [
+            "/",
+            "/handoff/",
+            "/api/sessions",
+            "/api/auth/token",
+            "/firefox",
+            "/json/list",
+            "/devtools/page/ABC",
+            "/api/mesh/overview",
+        ] {
+            assert_eq!(ask(&a, &token, path), Err(StatusCode::FORBIDDEN), "{path}");
+        }
+        // It ends soon, is bound to its session, and goes with the run token.
+        assert!(a.verify_run(&token, 1_000 + RUN_TOKEN_TTL_SECS).is_none());
+        assert!(!a.verify_token(&token, 1_000));
+        let other = Uuid::from_u128(2).to_string();
+        let forged = token.replace(&session.to_string(), &other);
+        assert_eq!(ask(&a, &forged, "/chromium"), Err(StatusCode::UNAUTHORIZED));
+        assert_eq!(
+            ask(&auth(Some("s3cret")), &token, "/chromium"),
+            Err(StatusCode::UNAUTHORIZED)
+        );
+        assert!(a.issue_run(1, session, 1_000).is_none());
     }
 
     #[test]

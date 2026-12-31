@@ -180,6 +180,11 @@ pub(crate) async fn handle_chromium_ws(
         }
     };
 
+    // A run that a run token started: where it may go is limited.
+    let guard = match state.auth.credential(&headers, None, auth::now()) {
+        Some(auth::Credential::Run { scope, .. }) => state.auth.scope(scope).map(|s| s.guard()),
+        _ => None,
+    };
     let Some(mut slot) = ClientSlot::new(&state, &session, true) else {
         return (StatusCode::GONE, "Session is closing").into_response();
     };
@@ -221,6 +226,7 @@ pub(crate) async fn handle_chromium_ws(
                     Some(crate::downloads::Claim::new(sd)),
                     slot.client.map(|id| (session.clients.clone(), id)),
                     params.human_input.unwrap_or(state.human_input_default),
+                    guard,
                 )
                 .await;
             }
@@ -377,6 +383,7 @@ pub(crate) async fn handle_page_ws(
                         None,
                         None,
                         false,
+                        None,
                     )
                     .await;
                 }

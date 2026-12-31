@@ -136,7 +136,7 @@ pub(crate) async fn api_mesh_node(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     state.check_auth(&headers)?;
-    let sessions_count = state.sessions.read().await.len();
+    let sessions_count = state.counted_sessions().await;
     let profiles_count = match fs::read_dir(&state.config.profiles_dir).await {
         Ok(mut dir) => {
             let mut c = 0;
@@ -587,7 +587,7 @@ pub async fn fetch_mesh_overview(state: &AppState) -> MeshOverview {
         version: env!("CARGO_PKG_VERSION").to_string(),
         revision: REVISION.map(str::to_string),
         uptime_seconds: state.start_time.elapsed().as_secs(),
-        active_sessions: local_sessions.len(),
+        active_sessions: state.counted_sessions().await,
         max_sessions: state.max_sessions,
         profiles_count: local_profiles.len(),
         recordings_count: local_recordings.len(),

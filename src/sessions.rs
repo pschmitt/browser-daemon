@@ -102,6 +102,19 @@ pub(crate) enum Slot {
 /// Claim a slot for a launch, or find the session the profile already has.
 /// A profile another request is launching right now is waited for, then
 /// attached to; one whose last browser is still quitting is waited for too.
+const SESSION_LIMIT: (StatusCode, &str) = (
+    StatusCode::SERVICE_UNAVAILABLE,
+    "Session limit reached. Try again later.",
+);
+
+fn gives_way(auth: &auth::Auth, session: &ManagedSession) -> bool {
+    session.viewer_count.load(Ordering::SeqCst) == 0
+        && session
+            .profile
+            .as_deref()
+            .is_some_and(|p| auth.is_run_token_profile(p))
+}
+
 pub(crate) async fn reserve_slot(
     sessions: &RwLock<HashMap<Uuid, ManagedSession>>,
     starting: &Arc<Starting>,
@@ -141,10 +154,7 @@ pub(crate) async fn reserve_slot(
                         max = max_sessions,
                         "Session limit reached"
                     );
-                    return Err((
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "Session limit reached. Try again later.",
-                    ));
+                    return Err(SESSION_LIMIT);
                 }
                 inner.count += 1;
                 if let Some(id) = id {
@@ -483,14 +493,65 @@ impl AppState {
         &self,
         profile: Option<&Profile>,
     ) -> Result<Slot, (StatusCode, &'static str)> {
-        reserve_slot(
-            &self.sessions,
-            &self.starting,
-            &self.profile_locks,
-            self.max_sessions,
-            profile.map(|p| p.meta.id),
-        )
-        .await
+        // One more try for each browser that gave way.
+        for _ in 0..4 {
+            let slot = reserve_slot(
+                &self.sessions,
+                &self.starting,
+                &self.profile_locks,
+                self.max_sessions,
+                profile.map(|p| p.meta.id),
+            )
+            .await;
+            let full = matches!(slot, Err(e) if e == SESSION_LIMIT);
+            if !full || !self.make_room(profile.map(|p| p.meta.name.as_str())).await {
+                return slot;
+            }
+        }
+        Err(SESSION_LIMIT)
+    }
+
+    /// Whether the session gives way when the node is full: a run token's browser that
+    /// nobody is looking at.
+    fn gives_way(&self, session: &ManagedSession) -> bool {
+        gives_way(&self.auth, session)
+    }
+
+    /// The sessions that count for whoever wants to know if the node is full.
+    pub async fn counted_sessions(&self) -> usize {
+        let sessions = self.sessions.read().await;
+        sessions.values().filter(|s| !self.gives_way(s)).count()
+    }
+
+    /// Closes a run token's browser for a session of `profile`. Not for another one of
+    /// a run token: those wait until there is room.
+    async fn make_room(&self, profile: Option<&str>) -> bool {
+        if profile.is_some_and(|p| self.auth.is_run_token_profile(p)) {
+            return false;
+        }
+        let Some(id) = self
+            .sessions
+            .read()
+            .await
+            .values()
+            .filter(|s| self.gives_way(s))
+            .max_by_key(|s| s.activity.idle_secs())
+            .map(|s| s.id)
+        else {
+            return false;
+        };
+        info!(session_id = %id, "Closing a run token's browser: its slot is needed");
+        let state = self.clone();
+        tokio::spawn(async move { state.terminate_session(&id).await });
+        // The slot is free once the session is out of the list; its browser may take
+        // longer to quit.
+        for _ in 0..100 {
+            if !self.sessions.read().await.contains_key(&id) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
     }
 
     /// Save what a restarted daemon needs to adopt the session's browser.
@@ -1105,6 +1166,17 @@ pub(crate) async fn api_get_session(
     let summary = session.summary(tabs, rec.as_ref());
     // With its public link, for the live view.
     let mut session_json = serde_json::to_value(&summary).unwrap_or_default();
+    // A run token is for its scripts: not for the link somebody shared the session with.
+    let viewer = state
+        .auth
+        .credential(&headers, None, auth::now())
+        .is_none_or(auth::Credential::is_viewer);
+    if !viewer {
+        return Ok(Json(serde_json::json!({
+            "session": session_json,
+            "targets": targets,
+        })));
+    }
     if let Some(share) = state
         .shares
         .all()
@@ -1216,6 +1288,28 @@ mod tests {
         profile: Option<Uuid>,
     ) -> Result<Slot, (StatusCode, &'static str)> {
         reserve_slot(sessions, starting, locks, max, profile).await
+    }
+
+    #[tokio::test]
+    async fn only_a_run_tokens_unwatched_browser_gives_way() {
+        let auth = |tokens| {
+            auth::Auth::new(
+                Some("s3cret".into()),
+                auth::HostPolicy::new("http://localhost", &[], 0),
+            )
+            .with_run_tokens(tokens)
+        };
+        let with = auth(vec![scoped::tests::scope()]);
+        let mut session = fake_session(Some(Uuid::new_v4())).await;
+        assert!(!gives_way(&with, &session), "no profile");
+        session.profile = Some("work".into());
+        assert!(!gives_way(&with, &session), "somebody else's profile");
+        session.profile = Some("bank".into());
+        assert!(gives_way(&with, &session));
+        // Without run tokens no session ever does.
+        assert!(!gives_way(&auth(Vec::new()), &session));
+        session.viewer_count.store(1, Ordering::SeqCst);
+        assert!(!gives_way(&with, &session), "a person is looking at it");
     }
 
     #[tokio::test]

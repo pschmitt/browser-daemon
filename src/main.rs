@@ -60,6 +60,7 @@ mod recordings_api;
 mod relay;
 mod replication;
 mod run_api;
+mod scoped;
 mod secret_agent;
 mod secrets;
 mod session_actions;
@@ -310,6 +311,11 @@ pub struct Args {
 
     #[arg(long, help = "Path to file containing shared cluster secret")]
     pub cluster_secret_file: Option<PathBuf>,
+
+    /// Run tokens: a JSON file with what each may do (docs/access-control.md). Such a
+    /// token starts given scripts in given profiles, without the cluster secret.
+    #[arg(long)]
+    pub run_tokens: Option<PathBuf>,
 
     /// A `Host` (HOST[:PORT]) the node answers to besides its public URL's and
     /// loopback's (repeat for several); other hosts get 403.
@@ -1000,7 +1006,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
-    let auth = Arc::new(auth::Auth::new(cluster_secret.clone(), hosts));
+    // A mistake in them turns them off, all of them, and nothing else on the node.
+    let run_tokens = match args.run_tokens.as_deref() {
+        Some(path) => {
+            let credentials = std::env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
+            scoped::load(
+                path,
+                credentials.as_deref(),
+                cluster_secret.as_deref(),
+                |proxy| proxies::find(&config.proxies, proxy).is_some(),
+            )
+            .unwrap_or_else(|e| {
+                error!("Run tokens are off: {e}");
+                Vec::new()
+            })
+        }
+        None => Vec::new(),
+    };
+    for scope in &run_tokens {
+        info!(token = %scope.name, "Run token configured");
+    }
+    let auth = Arc::new(auth::Auth::new(cluster_secret.clone(), hosts).with_run_tokens(run_tokens));
     let oidc = match (
         args.oidc_issuer_url.clone(),
         args.oidc_client_id.clone(),
@@ -1635,7 +1661,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn health_check(State(state): State<AppState>) -> impl IntoResponse {
-    let active_sessions = state.sessions.read().await.len();
+    let active_sessions = state.counted_sessions().await;
     let mut supported_engines = vec!["chromium"];
     if state.config.firefox_bin.is_some() {
         supported_engines.push("firefox");
